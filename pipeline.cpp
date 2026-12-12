@@ -25,10 +25,10 @@
 #include <unistd.h>
 
 namespace {
-constexpr size_t PartitionCount = 50;
+constexpr size_t PartitionCount = 40;
 constexpr size_t BlockBytes = 1024 * 1024;
-constexpr size_t BatchBytes = 40 * 1024 * 1024;
-constexpr auto ShardStartDelay = std::chrono::seconds(3);
+constexpr size_t BatchBytes = 100 * 1024 * 1024;
+constexpr auto ShardStartDelay = std::chrono::seconds(2);
 
 struct Mapping {
     size_t size;

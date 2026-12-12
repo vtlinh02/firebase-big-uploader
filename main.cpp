@@ -67,18 +67,19 @@ bool validDate(const std::string &s) {
 
 int main(int argc, char **argv) try {
     const char *help =
-        "firebase-big-uploader GAME YYYY-MM-DD SHARD.gz [SECOND.gz] [WORKERS_PER_FILE]\n"
-        "firebase-big-uploader GAME --local-gz PATH [SECOND.gz] [WORKERS_PER_FILE]\n";
+        "firebase-big-uploader GAME YYYY-MM-DD SHARD.gz [MORE.gz ...] [WORKERS_PER_FILE]\n"
+        "firebase-big-uploader GAME --local-gz PATH [MORE.gz ...] [WORKERS_PER_FILE]\n";
     if (argc == 2 && std::string(argv[1]) == "--help") { std::cout << help; return 0; }
-    if (argc < 4 || argc > 6) throw std::runtime_error(help);
-    unsigned workers = 14;
+    if (argc < 4) throw std::runtime_error(help);
+    unsigned workers = 4;
     int inputEnd = argc;
-    if (argc == 6 || (argc == 5 && !std::string_view(argv[4]).ends_with(".gz"))) {
+    if (argc > 4 && !std::string_view(argv[argc - 1]).ends_with(".gz")) {
         std::string_view arg(argv[--inputEnd]);
         auto [pos, err] = std::from_chars(arg.data(), arg.data() + arg.size(), workers);
         if (err != std::errc{} || pos != arg.data() + arg.size() || workers == 0)
             throw std::runtime_error("WORKERS must be a positive integer");
     }
+    if (inputEnd - 3 > 6) throw std::runtime_error("Expected at most six shards");
     const Game *game = nullptr;
     for (const auto &candidate : games) if (candidate.name == argv[1]) game = &candidate;
     if (!game) throw std::runtime_error("Unknown game");
@@ -110,9 +111,10 @@ int main(int argc, char **argv) try {
             archive = work.path / name;
             source = "gs://" + game->bucket + "/" + argv[2] + "/" + game->dataset + "/" + name;
         }
-        if (!shards.empty() && (source == shards.front().source ||
-            (local && fs::equivalent(archive, shards.front().archive))))
-            throw std::runtime_error("Duplicate shard");
+        for (const auto &previous : shards) {
+            if (source == previous.source || (local && fs::equivalent(archive, previous.archive)))
+                throw std::runtime_error("Duplicate shard");
+        }
         shards.push_back({source, archive, work.path / (std::to_string(i) + ".jsonl")});
     }
 

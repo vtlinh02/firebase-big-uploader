@@ -1,6 +1,6 @@
 # Firebase Big Uploader
 
-Chương trình C++20 cho Linux/EC2 xử lý đồng thời tối đa hai shard Firebase của cùng một game và ngày export. Formatter và simdjson nằm trong thư mục này. Bản đo nén dữ liệu thật bằng Zstd và mô phỏng upload S3 trong bộ nhớ.
+Chương trình C++20 cho Linux/EC2 xử lý đồng thời tối đa sáu shard Firebase của cùng một game và ngày export. Formatter và simdjson nằm trong thư mục này. Bản đo nén dữ liệu thật bằng Zstd và mô phỏng upload S3 trong bộ nhớ.
 
 ## Build và chạy
 
@@ -9,25 +9,25 @@ Cần GCC với libstdc++ hỗ trợ `<experimental/simd>`, GNU Make, thư việ
 ```sh
 make -j4
 python3 test.py
-./build/firebase-big-uploader colony 2026-12-08 events_000000000002.gz events_000000000004.gz
+./build/firebase-big-uploader colony 2026-12-08 events_00000000000{2..7}.gz
 ```
 
-Tham số cuối là số worker **mỗi file**, mặc định 14. Có thể truyền một shard hoặc chạy lại từ các archive đã tải về.
+Ví dụ trên dùng Bash để mở rộng dãy tên shard từ 002 đến 007. Tham số số nguyên tùy chọn ở cuối là số worker **mỗi file**, mặc định 4. Có thể truyền một shard hoặc chạy lại từ các archive đã tải về.
 
 ```sh
 ./build/firebase-big-uploader colony --local-gz /data/events_000000000002.gz /data/events_000000000004.gz 7
 ./build/firebase-big-uploader colony --local-gz /data/events_000000000004.gz
 ```
 
-Cấu hình game trong `games.h`. Với Colony, đặt service-account JSON tại `credentials/colony.json` tính từ thư mục chạy, hoặc đặt biến `COLONY_GCP_CREDENTIAL` thành đường dẫn tuyệt đối. Service account cần quyền đọc object nguồn. Shard thứ nhất bắt đầu ngay. Nếu có shard thứ hai, chương trình đợi 3 giây sau khi khởi chạy shard thứ nhất rồi khởi chạy shard thứ hai. Khi dùng archive local, độ trễ áp dụng trước khi giải nén. Mỗi shard tự tải từ `gs://<bucket>/<ngày>/<dataset>/<shard>` bằng `gcloud storage cp --do-not-decompress`, giải nén bằng `gzip -dc` rồi bắt đầu convert. Thư mục tạm trên `TMPDIR` cần đủ chỗ cho cả hai JSONL và các archive tải xuống. Chương trình dọn thư mục này khi thoát bình thường hoặc bắt được lỗi.
+Cấu hình game trong `games.h`. Với Colony, đặt service-account JSON tại `credentials/colony.json` tính từ thư mục chạy, hoặc đặt biến `COLONY_GCP_CREDENTIAL` thành đường dẫn tuyệt đối. Service account cần quyền đọc object nguồn. Shard thứ nhất bắt đầu ngay. Mỗi shard tiếp theo khởi chạy sau shard trước 2 giây theo thứ tự tham số. Khi dùng archive local, độ trễ áp dụng trước khi giải nén. Mỗi shard tự tải từ `gs://<bucket>/<ngày>/<dataset>/<shard>` bằng `gcloud storage cp --do-not-decompress`, giải nén bằng `gzip -dc` rồi bắt đầu convert. Thư mục tạm trên `TMPDIR` cần đủ chỗ cho các JSONL và các archive tải xuống. Chương trình dọn thư mục này khi thoát bình thường hoặc bắt được lỗi.
 
 ## Xử lý
 
-Mỗi worker đọc một đoạn mmap có ranh giới trùng đầu dòng, quét dấu xuống dòng bằng SIMD theo khối 1 MiB và gợi ý kernel đọc trước khối kế tiếp. Worker dùng `MADV_DONTNEED` cho các trang đã xử lý của khối trước và giữ phần dòng đang đọc đến khi convert xong. Mỗi worker có parser simdjson, formatter và 50 partition local riêng. ID được hash bằng FNV-1a 64-bit trên các byte UTF-8 rồi lấy modulo 50. ID thiếu, rỗng hoặc không phải chuỗi đi vào partition 0. Dòng convert lỗi được bỏ qua và đếm trong `failed`.
+Mỗi worker đọc một đoạn mmap có ranh giới trùng đầu dòng, quét dấu xuống dòng bằng SIMD theo khối 1 MiB và gợi ý kernel đọc trước khối kế tiếp. Worker dùng `MADV_DONTNEED` cho các trang đã xử lý của khối trước và giữ phần dòng đang đọc đến khi convert xong. Mỗi worker có parser simdjson, formatter và 40 partition local riêng. ID được hash bằng FNV-1a 64-bit trên các byte UTF-8 rồi lấy modulo 40. ID thiếu, rỗng hoặc không phải chuỗi đi vào partition 0. Dòng convert lỗi được bỏ qua và đếm trong `failed`.
 
-Worker hoàn thành đoạn của mình thì merge ngay dữ liệu local vào 50 partition global dùng chung giữa hai file. Mỗi partition có một mutex. Worker chuyển quyền sở hữu buffer nếu toàn bộ local vừa trong một global đang rỗng. Các trường hợp còn lại append từng đoạn byte liên tiếp chứa các event trọn vẹn. Thứ tự event giữa các worker phụ thuộc lịch chạy.
+Worker hoàn thành đoạn của mình thì merge ngay dữ liệu local vào 40 partition global dùng chung giữa tất cả các file trong lượt chạy. Mỗi partition có một mutex. Worker chuyển quyền sở hữu buffer nếu toàn bộ local vừa trong một global đang rỗng. Các trường hợp còn lại append từng đoạn byte liên tiếp chứa các event trọn vẹn. Thứ tự event giữa các worker phụ thuộc lịch chạy.
 
-Khi batch đạt 40 MiB thô hoặc event tiếp theo sẽ vượt giới hạn, worker tách batch ra, nhả mutex, nén Zstd mức 9 và gọi `uploadToS3()` mô phỏng. Buffer thô và buffer nén được giải phóng khi hàm xử lý batch kết thúc. Một event đơn lẻ vượt 40 MiB làm chương trình báo lỗi. Sau khi cả hai file hoàn tất, chương trình nén các batch còn lại, rồi đối chiếu số event trong các batch với số dòng convert thành công.
+Khi batch đạt 100 MiB thô hoặc event tiếp theo sẽ vượt giới hạn, worker tách batch ra, nhả mutex, nén Zstd mức 9 và gọi `uploadToS3()` mô phỏng. Buffer thô và buffer nén được giải phóng khi hàm xử lý batch kết thúc. Một event đơn lẻ vượt 100 MiB làm chương trình báo lỗi. Sau khi tất cả các file hoàn tất, chương trình nén các batch còn lại, rồi đối chiếu số event trong các batch với số dòng convert thành công.
 
 ## Log và số đo
 

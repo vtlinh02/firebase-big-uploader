@@ -1,4 +1,4 @@
-"""Offline regression tests for one or two shards. Run after make."""
+"""Offline regression tests for up to six shards. Run after make."""
 import gzip
 import json
 import re
@@ -40,34 +40,40 @@ with tempfile.TemporaryDirectory() as directory:
     reference = run([a], 1, [a])
     assert "rows=7 converted=6 failed=1 empty_or_missing_id=2" in reference
     assert batches(reference) == batches(run([a], 14, [a]))
-    assert {part: rows for part, _, rows, _ in batches(reference)} == {0: 2, 31: 3, 46: 1}
+    assert {part: rows for part, _, rows, _ in batches(reference)} == {0: 2, 11: 3, 36: 1}
 
     b.write_bytes(gzip.compress(b""))
-    default_run = run([a, b], None, [a, b])
-    assert len(re.findall(r" workers=14$", default_run, re.M)) == 2
+    shards = [a, b]
+    for name in ("c.gz", "d.gz", "e.gz", "f.gz"):
+        shard = Path(directory) / name
+        shard.write_bytes(gzip.compress(b""))
+        shards.append(shard)
+    default_run = run(shards, None, shards)
+    assert len(re.findall(r" workers=4$", default_run, re.M)) == 6
     assert batches(reference) == batches(default_run)
     assert "batches=0" in run([b], 14, [b])
     b.write_bytes(gzip.compress(event("abc").encode())[:-3])
     run([a, b], 1, [a], success=False)
-    run([a, a], 14, success=False)
+    run([a, b, b], 4, success=False)
+    run([*shards, a], None, success=False)
 
     # Each shard alone fits. Together they must seal one batch during merge
     # and leave the rest in the same partition until final flush.
     row = (event("abc", "x" * MIB) + "\n").encode()
-    rows_per_shard = 24
+    rows_per_shard = 60
     for archive in (a, b):
         with gzip.open(archive, "wb", compresslevel=1) as output:
             for _ in range(rows_per_shard):
                 output.write(row)
     one, = batches(run([a], 1, [a]))
     size, remainder = divmod(one[3], rows_per_shard)
-    assert one[:3] == (31, 1, rows_per_shard) and remainder == 0
-    capacity = 40 * MIB // size
+    assert one[:3] == (11, 1, rows_per_shard) and remainder == 0
+    capacity = 100 * MIB // size
     assert rows_per_shard < capacity < 2 * rows_per_shard
     both = run([a, b], 3, [a, b])
     assert "batches_before_final_flush=1" in both
     remaining = 2 * rows_per_shard - capacity
-    assert batches(both) == [(31, 1, capacity, capacity * size),
-                             (31, 2, remaining, remaining * size)]
+    assert batches(both) == [(11, 1, capacity, capacity * size),
+                             (11, 2, remaining, remaining * size)]
 
-print("Passed shard completion, error handling, shared partitions and 40 MiB batch splitting.")
+print("Passed shard completion, error handling, shared partitions and 100 MiB batch splitting.")
