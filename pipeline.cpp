@@ -3,7 +3,9 @@
 #include <zstd.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <experimental/simd>
 #include <fcntl.h>
@@ -11,6 +13,11 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
+#include <span>
+#include <syncstream>
+#include <thread>
+#include <utility>
 #include <stdexcept>
 #include <system_error>
 #include <sys/mman.h>
@@ -20,7 +27,8 @@
 namespace {
 constexpr size_t PartitionCount = 50;
 constexpr size_t BlockBytes = 1024 * 1024;
-constexpr size_t BatchBytes = 210 * 1024 * 1024;
+constexpr size_t BatchBytes = 40 * 1024 * 1024;
+constexpr auto ShardStartDelay = std::chrono::seconds(3);
 
 struct Mapping {
     size_t size;
@@ -97,7 +105,7 @@ Worker convert(const char *data, size_t start, size_t end, int account) {
         rowStart = rowEnd + 1;
         ++result.rows;
         if (!ok) { ++result.failed; return; }
-        if (row.size() > BatchBytes) throw std::runtime_error("Formatted event exceeds 210 MiB");
+        if (row.size() > BatchBytes) throw std::runtime_error("Formatted event exceeds batch size limit");
         result.missingId += id.empty();
         formatted.emplace_back(partitionId(id), std::move(row));
     };
@@ -133,91 +141,146 @@ Worker convert(const char *data, size_t start, size_t end, int account) {
     return result;
 }
 
-std::vector<Worker> readWorkers(const std::filesystem::path &path, int account, unsigned workers) {
-    Mapping input(path);
-    std::vector<std::future<Worker>> jobs;
-    size_t start = 0;
+struct Batch {
+    std::string bytes;
+    size_t rows = 0;
+};
+
+struct GlobalPartition {
+    std::mutex mutex;
+    Batch open;
+    size_t batches = 0;
+};
+
+struct UploadSink {
+    std::mutex mutex;
+    size_t rows = 0, raw = 0, compressed = 0, batches = 0;
+
+    void uploadToS3(size_t id, size_t sequence, size_t count, size_t rawBytes,
+                    std::span<const char> payload) {
+        // Simulated upload. The caller owns the payload until this call returns.
+        std::lock_guard lock(mutex);
+        rows += count;
+        raw += rawBytes;
+        compressed += payload.size();
+        ++batches;
+        std::osyncstream(std::cout) << "partition=" << id << " batch=" << sequence
+            << " rows=" << count << " raw_bytes=" << rawBytes << " zstd_bytes=" << payload.size() << '\n';
+    }
+};
+
+void compressAndUpload(Batch batch, size_t id, size_t sequence, UploadSink &sink) {
+    size_t bound = ZSTD_compressBound(batch.bytes.size());
+    auto dest = std::make_unique_for_overwrite<char[]>(bound);
+    size_t size = ZSTD_compress(dest.get(), bound, batch.bytes.data(), batch.bytes.size(), 9);
+    if (ZSTD_isError(size)) throw std::runtime_error(ZSTD_getErrorName(size));
+    sink.uploadToS3(id, sequence, batch.rows, batch.bytes.size(), {dest.get(), size});
+}
+
+void mergeLocal(Partition &local, GlobalPartition &global, size_t id, UploadSink &sink) {
+    size_t first = 0, offset = 0;
+    while (first < local.ends.size()) {
+        Batch sealed;
+        size_t sequence;
+        {
+            std::lock_guard lock(global.mutex);
+            auto &open = global.open;
+            if (first == 0 && open.rows == 0 && local.bytes.size() <= BatchBytes) {
+                open.bytes.swap(local.bytes);
+                open.rows = local.ends.size();
+                first = local.ends.size();
+            } else {
+                // Copy one contiguous span ending at the last whole event that fits.
+                size_t limit = offset + (BatchBytes - open.bytes.size());
+                auto last = std::upper_bound(local.ends.begin() + first, local.ends.end(), limit);
+                size_t next = static_cast<size_t>(last - local.ends.begin());
+                if (first < next) {
+                    size_t end = local.ends[next - 1];
+                    open.bytes.append(local.bytes.data() + offset, end - offset);
+                    open.rows += next - first;
+                    offset = end;
+                    first = next;
+                }
+            }
+            if (first == local.ends.size() && open.bytes.size() < BatchBytes) break;
+            sealed = std::exchange(open, Batch{});
+            sequence = ++global.batches;
+        }
+        compressAndUpload(std::move(sealed), id, sequence, sink);
+    }
+    local = {};
+}
+
+struct MergedLog {
+    char path[24] = "merged-XXXXXX.txt";
+    std::unique_ptr<FILE, int (*)(FILE *)> file{nullptr, fclose};
+    std::mutex mutex;
+
+    MergedLog() {
+        int fd = mkostemps(path, 4, O_CLOEXEC);
+        if (fd < 0) throw std::system_error(errno, std::generic_category(), "create merge log");
+        file.reset(fdopen(fd, "w"));
+        if (!file) {
+            int error = errno;
+            close(fd);
+            throw std::system_error(error, std::generic_category(), "open merge log");
+        }
+        std::cout << "merged_log=" << path << '\n';
+    }
+    void record(const std::string &source) {
+        std::lock_guard lock(mutex);
+        if (fprintf(file.get(), "merged\t%s\n", source.c_str()) < 0 || fflush(file.get()) != 0)
+            throw std::system_error(errno, std::generic_category(), "write merge log");
+    }
+};
+
+struct Counts {
+    size_t rows = 0, failed = 0, missingId = 0;
+    Counts &operator+=(const Counts &other) {
+        rows += other.rows;
+        failed += other.failed;
+        missingId += other.missingId;
+        return *this;
+    }
+};
+
+using GlobalPartitions = std::array<GlobalPartition, PartitionCount>;
+
+Counts processFile(const Shard &shard, int account, unsigned workers, GlobalPartitions &globals,
+                   UploadSink &sink, MergedLog &log) {
+    auto start = Clock::now();
+    Mapping input(shard.jsonl);
+    std::vector<std::pair<size_t, size_t>> ranges;
+    size_t begin = 0;
     workers = static_cast<unsigned>(std::min<size_t>(workers, input.size));
-    for (size_t i = 1; i <= workers && start < input.size; ++i) {
+    for (size_t i = 1; i <= workers && begin < input.size; ++i) {
         size_t cut = (input.size / workers) * i + ((input.size % workers) * i) / workers;
-        if (cut <= start) continue;
+        if (cut <= begin) continue;
         if (cut < input.size && input.data[cut - 1] != '\n') {
             auto lf = static_cast<const char *>(memchr(input.data + cut, '\n', input.size - cut));
             cut = lf ? size_t(lf - input.data) + 1 : input.size;
         }
-        jobs.push_back(std::async(std::launch::async, convert, input.data, start, cut, account));
-        start = cut;
+        ranges.emplace_back(begin, cut);
+        begin = cut;
     }
-    std::vector<Worker> result;
-    for (auto &job : jobs) result.push_back(job.get());
-    reportMemory("converted_mapped");
-    return result;
-}
-
-struct Stats {
-    size_t rows = 0, raw = 0, compressed = 0, batches = 0, copied = 0;
-    size_t sampledRssKiB = 0;
-    double compressionSeconds = 0;
-};
-
-void compressBatch(std::string_view batch, size_t rows, size_t id, Stats &stats) {
-    auto start = Clock::now();
-    size_t bound = ZSTD_compressBound(batch.size());
-    auto dest = std::make_unique_for_overwrite<char[]>(bound);
-    size_t size = ZSTD_compress(dest.get(), bound, batch.data(), batch.size(), 9);
-    if (ZSTD_isError(size)) throw std::runtime_error(ZSTD_getErrorName(size));
-    stats.compressionSeconds += elapsed(start);
-    std::ifstream statm("/proc/self/statm");
-    size_t virtualPages, residentPages;
-    if (statm >> virtualPages >> residentPages)
-        stats.sampledRssKiB = std::max(stats.sampledRssKiB, residentPages * sysconf(_SC_PAGESIZE) / 1024);
-    stats.rows += rows;
-    stats.raw += batch.size();
-    stats.compressed += size;
-    ++stats.batches;
-    std::cout << "partition=" << id << " batch=" << stats.batches << " rows=" << rows
-              << " raw_bytes=" << batch.size() << " zstd_bytes=" << size << '\n';
-}
-
-Stats mergePartition(std::vector<Worker> &workers, size_t id) {
-    Stats stats;
-    size_t totalBytes = 0;
-    for (auto &worker : workers) totalBytes += worker.local[id].bytes.size();
-    if (!totalBytes) return stats;
-    std::string batch;
-    size_t batchRows = 0;
-    for (auto &worker : workers) {
-        auto &part = worker.local[id];
-        if (part.ends.empty()) continue;
-        if (batch.empty() && part.bytes.size() <= BatchBytes) {
-            batch = std::move(part.bytes);
-            batchRows = part.ends.size();
-        } else {
-            // Reserve once and copy whole contiguous spans of complete events.
-            batch.reserve(std::min(totalBytes, BatchBytes));
-            size_t offset = 0;
-            auto first = part.ends.begin();
-            while (first != part.ends.end()) {
-                size_t limit = offset + (BatchBytes - batch.size());
-                auto last = std::upper_bound(first, part.ends.end(), limit);
-                if (last == first) {
-                    compressBatch(batch, batchRows, id, stats);
-                    batch.clear();
-                    batchRows = 0;
-                    continue;
-                }
-                size_t end = *(last - 1);
-                batch.append(part.bytes.data() + offset, end - offset);
-                stats.copied += end - offset;
-                batchRows += last - first;
-                first = last;
-                offset = end;
-            }
-        }
-        part = {}; // Release this worker's memory before merging the next one.
+    std::atomic<size_t> remaining(ranges.size());
+    std::vector<std::future<Counts>> jobs;
+    for (auto [first, last] : ranges) {
+        jobs.push_back(std::async(std::launch::async, [&, first, last] {
+            auto worker = convert(input.data, first, last, account);
+            for (size_t id = 0; id < PartitionCount; ++id)
+                mergeLocal(worker.local[id], globals[id], id, sink);
+            if (remaining.fetch_sub(1) == 1) log.record(shard.source);
+            return Counts{worker.rows, worker.failed, worker.missingId};
+        }));
     }
-    if (!batch.empty()) compressBatch(batch, batchRows, id, stats);
-    return stats;
+    if (ranges.empty()) log.record(shard.source);
+    Counts total;
+    for (auto &job : jobs) total += job.get();
+    std::osyncstream(std::cout) << "merged_source=" << shard.source << " rows=" << total.rows
+        << " converted=" << total.rows - total.failed << " failed=" << total.failed
+        << " read_convert_merge_s=" << elapsed(start) << '\n';
+    return total;
 }
 } // namespace
 
@@ -235,36 +298,33 @@ void reportMemory(const char *stage) {
     std::cout << '\n';
 }
 
-void processJsonl(const std::filesystem::path &path, int account, unsigned workers) {
-    auto start = Clock::now();
-    auto results = readWorkers(path, account, workers);
-    auto conversion = elapsed(start);
-    reportMemory("before_merge");
-    size_t rows = 0, failed = 0, missing = 0;
-    for (const auto &worker : results) {
-        rows += worker.rows;
-        failed += worker.failed;
-        missing += worker.missingId;
+void processShards(const std::vector<Shard> &shards, int account, unsigned workers,
+                   const std::function<void(const Shard &)> &prepare) {
+    GlobalPartitions globals;
+    UploadSink sink;
+    MergedLog log;
+    std::vector<std::future<Counts>> files;
+    for (const auto &shard : shards) {
+        if (!files.empty()) std::this_thread::sleep_for(ShardStartDelay);
+        files.push_back(std::async(std::launch::async, [&shard, &prepare, &globals, &sink, &log, account, workers] {
+            prepare(shard);
+            return processFile(shard, account, workers, globals, sink, log);
+        }));
     }
-    auto mergeStart = Clock::now();
-    Stats total;
-    for (size_t id = 0; id < PartitionCount; ++id) {
-        auto stats = mergePartition(results, id);
-        total.rows += stats.rows;
-        total.raw += stats.raw;
-        total.compressed += stats.compressed;
-        total.copied += stats.copied;
-        total.batches += stats.batches;
-        total.sampledRssKiB = std::max(total.sampledRssKiB, stats.sampledRssKiB);
-        total.compressionSeconds += stats.compressionSeconds;
+    Counts total;
+    for (auto &file : files) total += file.get();
+    // All producers have joined. Flush the shared tails once for the entire run.
+    auto flushing = Clock::now();
+    size_t fullBatches = sink.batches;
+    for (size_t id = 0; id < globals.size(); ++id) {
+        auto &global = globals[id];
+        if (global.open.rows)
+            compressAndUpload(std::move(global.open), id, ++global.batches, sink);
     }
-    double mergeSeconds = elapsed(mergeStart) - total.compressionSeconds;
-    if (rows != total.rows + failed) throw std::logic_error("Partition row count mismatch");
-    reportMemory("after_merge");
-    std::cout << "read_convert_partition_s=" << conversion << " merge_s=" << mergeSeconds
-              << " zstd_s=" << total.compressionSeconds << " merge_append_bytes=" << total.copied
-              << " merge_sampled_rss_kib=" << total.sampledRssKiB
-              << " rows=" << rows << " converted=" << total.rows << " failed=" << failed
-              << " empty_or_missing_id=" << missing << " raw_bytes=" << total.raw
-              << " zstd_bytes=" << total.compressed << " batches=" << total.batches << '\n';
+    if (total.rows != sink.rows + total.failed) throw std::logic_error("Partition row count mismatch");
+    std::cout << "final_flush_s=" << elapsed(flushing) << " rows=" << total.rows
+        << " converted=" << sink.rows << " failed=" << total.failed
+        << " empty_or_missing_id=" << total.missingId << " raw_bytes=" << sink.raw
+        << " zstd_bytes=" << sink.compressed << " batches=" << sink.batches
+        << " batches_before_final_flush=" << fullBatches << '\n';
 }

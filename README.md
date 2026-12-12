@@ -1,34 +1,36 @@
 # Firebase Big Uploader
 
-Chương trình C++20 cho Linux/EC2 xử lý một shard Firebase của một game trong mỗi lần chạy. Formatter và simdjson có trong thư mục này. Bản đo dừng sau bước nén Zstd và giải phóng batch.
+Chương trình C++20 cho Linux/EC2 xử lý đồng thời tối đa hai shard Firebase của cùng một game và ngày export. Formatter và simdjson nằm trong thư mục này. Bản đo nén dữ liệu thật bằng Zstd và mô phỏng upload S3 trong bộ nhớ.
 
 ## Build và chạy
 
-Cần GCC với libstdc++ hỗ trợ `<experimental/simd>` (đã build với GCC 13), GNU Make, header và thư viện phát triển Zstandard, GNU gzip. Chế độ GCS cần thêm Google Cloud CLI (`gcloud` trong PATH). Trên Ubuntu 24.04 có thể cài các gói build bằng `sudo apt install g++ make libzstd-dev gzip`.
-
-Chạy từ thư mục dự án:
+Cần GCC với libstdc++ hỗ trợ `<experimental/simd>`, GNU Make, thư viện phát triển Zstandard và gzip. Trên Ubuntu 24.04 có thể cài bằng `sudo apt install g++ make libzstd-dev gzip`. Chế độ GCS cần Google Cloud CLI trong PATH.
 
 ```sh
 make -j4
 python3 test.py
-./build/firebase-big-uploader colony 2026-12-08 events_000000000004.gz 14
+./build/firebase-big-uploader colony 2026-12-08 events_000000000002.gz events_000000000004.gz
 ```
 
-Cấu hình từng game ở `games.h` gồm tên, GCS bucket, dataset, đường dẫn service-account JSON, tên biến môi trường tùy chọn và DataBuckets account. Với Colony, đặt file JSON trên EC2 tại `credentials/colony.json` tính từ thư mục chạy, hoặc đặt `COLONY_GCP_CREDENTIAL` thành đường dẫn tuyệt đối. Thư mục `credentials/` đã được thêm vào .gitignore. Service account cần quyền đọc object nguồn.
-
-Chương trình dựng URI `gs://<bucket>/<ngày>/<dataset>/<shard>`, gọi `gcloud storage cp --do-not-decompress`, sau đó dùng `gzip -dc` để giải nén trong thư mục tạm riêng. Có thể đặt `TMPDIR` trỏ tới volume có đủ chỗ cho cả archive và JSONL. Thư mục tạm được dọn khi chương trình kết thúc bình thường hoặc bắt được lỗi.
-
-Để đo lại cùng một archive đã tải, chạy:
+Tham số cuối là số worker **mỗi file**, mặc định 14. Có thể truyền một shard hoặc chạy lại từ các archive đã tải về.
 
 ```sh
-./build/firebase-big-uploader colony --local-gz /data/events_000000000004.gz 1
-./build/firebase-big-uploader colony --local-gz /data/events_000000000004.gz 14
+./build/firebase-big-uploader colony --local-gz /data/events_000000000002.gz /data/events_000000000004.gz 7
+./build/firebase-big-uploader colony --local-gz /data/events_000000000004.gz
 ```
 
-## Xử lý và số đo
+Cấu hình game trong `games.h`. Với Colony, đặt service-account JSON tại `credentials/colony.json` tính từ thư mục chạy, hoặc đặt biến `COLONY_GCP_CREDENTIAL` thành đường dẫn tuyệt đối. Service account cần quyền đọc object nguồn. Shard thứ nhất bắt đầu ngay. Nếu có shard thứ hai, chương trình đợi 3 giây sau khi khởi chạy shard thứ nhất rồi khởi chạy shard thứ hai. Khi dùng archive local, độ trễ áp dụng trước khi giải nén. Mỗi shard tự tải từ `gs://<bucket>/<ngày>/<dataset>/<shard>` bằng `gcloud storage cp --do-not-decompress`, giải nén bằng `gzip -dc` rồi bắt đầu convert. Thư mục tạm trên `TMPDIR` cần đủ chỗ cho cả hai JSONL và các archive tải xuống. Chương trình dọn thư mục này khi thoát bình thường hoặc bắt được lỗi.
 
-Mặc định 14 worker. Mỗi worker đọc một đoạn mmap có ranh giới trùng đầu dòng, quét dấu xuống dòng bằng SIMD theo khối 1 MiB và gợi ý kernel đọc trước khối tiếp theo. Sau khi xử lý xong một khối, worker dùng `MADV_DONTNEED` trên các trang bộ nhớ đã xử lý của khối trước. Nếu một dòng kéo dài qua nhiều khối, worker giữ các trang chứa dòng đó đến khi convert xong. Khi worker hoàn tất, nó báo bỏ cả các trang trọn vẹn còn lại trong đoạn của mình. Linux vẫn có thể giữ dữ liệu trong page cache của file. Mỗi dòng được parse bằng simdjson và convert bằng formatter riêng của worker. ID được hash bằng FNV-1a 64-bit trên các byte UTF-8 rồi lấy modulo 50. ID thiếu, rỗng hoặc không phải chuỗi đi vào partition 0 và được đếm trong `empty_or_missing_id`. Formatter bỏ qua và đếm dòng chuyển đổi lỗi.
+## Xử lý
 
-Sau khi tất cả worker hoàn tất, chương trình merge từng partition theo thứ tự đoạn nguồn, giữ trọn từng event, đóng batch tối đa 210 MiB trước nén và dùng Zstd mức 9. Một event đơn lẻ vượt ngưỡng sẽ làm chương trình báo lỗi. Mỗi batch in partition, số dòng, byte trước/sau nén. Lệnh thành công khi hoàn thành cả shard và tổng số event trong các batch khớp số dòng convert thành công.
+Mỗi worker đọc một đoạn mmap có ranh giới trùng đầu dòng, quét dấu xuống dòng bằng SIMD theo khối 1 MiB và gợi ý kernel đọc trước khối kế tiếp. Worker dùng `MADV_DONTNEED` cho các trang đã xử lý của khối trước và giữ phần dòng đang đọc đến khi convert xong. Mỗi worker có parser simdjson, formatter và 50 partition local riêng. ID được hash bằng FNV-1a 64-bit trên các byte UTF-8 rồi lấy modulo 50. ID thiếu, rỗng hoặc không phải chuỗi đi vào partition 0. Dòng convert lỗi được bỏ qua và đếm trong `failed`.
 
-Các trường `download_s`, `gunzip_s`, `read_convert_partition_s`, `merge_s`, `zstd_s` và `total_s` tính theo giây đồng hồ thực. `VmHWM_kib` là RSS đỉnh của tiến trình C++ và có tính các trang input mmap đang nằm trong RAM. `RssAnon_kib` và `RssFile_kib` là số tại thời điểm in. `merge_sampled_rss_kib` là mẫu RSS lớn nhất đo ngay sau khi nén từng batch. Các tiến trình con tải/giải nén báo mức đỉnh riêng. `merge_append_bytes` đếm số byte append tường minh từ buffer local sang global.
+Worker hoàn thành đoạn của mình thì merge ngay dữ liệu local vào 50 partition global dùng chung giữa hai file. Mỗi partition có một mutex. Worker chuyển quyền sở hữu buffer nếu toàn bộ local vừa trong một global đang rỗng. Các trường hợp còn lại append từng đoạn byte liên tiếp chứa các event trọn vẹn. Thứ tự event giữa các worker phụ thuộc lịch chạy.
+
+Khi batch đạt 40 MiB thô hoặc event tiếp theo sẽ vượt giới hạn, worker tách batch ra, nhả mutex, nén Zstd mức 9 và gọi `uploadToS3()` mô phỏng. Buffer thô và buffer nén được giải phóng khi hàm xử lý batch kết thúc. Một event đơn lẻ vượt 40 MiB làm chương trình báo lỗi. Sau khi cả hai file hoàn tất, chương trình nén các batch còn lại, rồi đối chiếu số event trong các batch với số dòng convert thành công.
+
+## Log và số đo
+
+Mỗi lần chạy tạo một file `merged-XXXXXX.txt` trong thư mục làm việc. Worker cuối cùng của mỗi shard ghi một dòng `merged<TAB>nguồn` khi tất cả worker của shard đã merge thành công. Một phần dữ liệu lúc đó có thể vẫn nằm trong các batch global đang mở. Marker thể hiện tiến độ merge trong lần chạy đó. Nếu process gặp lỗi, chương trình trả exit code khác 0.
+
+Mỗi shard báo số dòng, số lỗi, thời điểm bắt đầu tính từ đầu lượt chạy (`start_offset_s`), `download_s`, `gunzip_s` và `read_convert_merge_s`. Thời gian cuối bao gồm cả thời gian worker nén các batch đóng ngay trong lúc merge. Các shard chạy chồng thời gian lên nhau. Mỗi batch báo partition, số thứ tự trong partition, số event, số byte thô và số byte nén. Tổng kết có `batches_before_final_flush`, thời gian nén các batch còn lại (`final_flush_s`), tổng thời gian (`total_s`) và RSS đỉnh của tiến trình C++ (`VmHWM_kib`). Các tiến trình con tải/giải nén báo RSS đỉnh riêng.

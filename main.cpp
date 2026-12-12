@@ -10,6 +10,8 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <spawn.h>
+#include <syncstream>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -31,30 +33,28 @@ struct WorkDir {
     }
 };
 
-// Run before starting workers. Arguments are passed to exec directly.
+// Other shards may already have active workers. Use posix_spawnp without a shell.
 void run(std::vector<std::string> args, const fs::path &output = {}) {
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
-    auto pid = fork();
-    if (pid < 0) throw std::system_error(errno, std::generic_category(), "fork");
-    if (pid == 0) {
-        if (!output.empty()) {
-            int fd = open(output.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
-            if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0) { perror("output"); _exit(126); }
-            if (fd != STDOUT_FILENO) close(fd);
-        }
-        execvp(argv[0], argv.data());
-        perror(argv[0]);
-        _exit(127);
-    }
+    posix_spawn_file_actions_t actions;
+    int error = posix_spawn_file_actions_init(&actions);
+    if (error) throw std::system_error(error, std::generic_category(), "spawn actions");
+    if (!output.empty())
+        error = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, output.c_str(),
+                                                 O_CREAT | O_EXCL | O_WRONLY, 0600);
+    pid_t pid;
+    if (!error) error = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (error) throw std::system_error(error, std::generic_category(), args.front());
     int status;
     rusage usage{};
     while (wait4(pid, &status, 0, &usage) < 0) {
         if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "wait4");
     }
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) throw std::runtime_error(args.front() + " failed");
-    std::cout << "child=" << args.front() << " peak_rss_kib=" << usage.ru_maxrss << '\n';
+    std::osyncstream(std::cout) << "child=" << args.front() << " peak_rss_kib=" << usage.ru_maxrss << '\n';
 }
 
 bool validDate(const std::string &s) {
@@ -67,13 +67,14 @@ bool validDate(const std::string &s) {
 
 int main(int argc, char **argv) try {
     const char *help =
-        "firebase-big-uploader GAME YYYY-MM-DD events_000000000004.gz [WORKERS]\n"
-        "firebase-big-uploader GAME --local-gz PATH [WORKERS]\n";
+        "firebase-big-uploader GAME YYYY-MM-DD SHARD.gz [SECOND.gz] [WORKERS_PER_FILE]\n"
+        "firebase-big-uploader GAME --local-gz PATH [SECOND.gz] [WORKERS_PER_FILE]\n";
     if (argc == 2 && std::string(argv[1]) == "--help") { std::cout << help; return 0; }
-    if (argc != 4 && argc != 5) throw std::runtime_error(help);
+    if (argc < 4 || argc > 6) throw std::runtime_error(help);
     unsigned workers = 14;
-    if (argc == 5) {
-        std::string_view arg(argv[4]);
+    int inputEnd = argc;
+    if (argc == 6 || (argc == 5 && !std::string_view(argv[4]).ends_with(".gz"))) {
+        std::string_view arg(argv[--inputEnd]);
         auto [pos, err] = std::from_chars(arg.data(), arg.data() + arg.size(), workers);
         if (err != std::errc{} || pos != arg.data() + arg.size() || workers == 0)
             throw std::runtime_error("WORKERS must be a positive integer");
@@ -83,36 +84,53 @@ int main(int argc, char **argv) try {
     if (!game) throw std::runtime_error("Unknown game");
     auto start = Clock::now();
     WorkDir work;
-    fs::path archive = argv[3];
-    double download = 0;
     bool local = std::string_view(argv[2]) == "--local-gz";
     if (!local) {
-        std::string day(argv[2]), shard(argv[3]);
-        if (!validDate(day) || shard.size() != 22 || !shard.starts_with("events_") ||
-            !shard.ends_with(".gz") || shard.substr(7,12).find_first_not_of("0123456789") != std::string::npos)
-            throw std::runtime_error("Expected YYYY-MM-DD and events_<12 digits>.gz");
+        if (!validDate(argv[2])) throw std::runtime_error("Expected YYYY-MM-DD");
         const char *credential = std::getenv(game->credentialEnv.c_str());
         if (!credential || !*credential) credential = game->credentialPath.c_str();
         if (!fs::is_regular_file(credential))
             throw std::runtime_error("Missing service-account file. Configure " + game->credentialPath + " or " + game->credentialEnv);
         if (setenv("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", credential, 1) < 0)
             throw std::system_error(errno, std::generic_category(), "setenv");
-        archive = work.path / shard;
-        std::string uri = "gs://" + game->bucket + "/" + day + "/" + game->dataset + "/" + shard;
-        std::cout << "source=" << uri << std::endl;
-        auto downloading = Clock::now();
-        run({"gcloud", "storage", "cp", "--quiet", "--do-not-decompress", uri, archive.string()});
-        download = elapsed(downloading);
     }
-    if (!fs::is_regular_file(archive)) throw std::runtime_error("Missing input archive");
-    auto jsonl = work.path / "events.jsonl";
-    auto decompressing = Clock::now();
-    run({"gzip", "-dc", "--", archive.string()}, jsonl);
-    std::cout << std::fixed << std::setprecision(4) << "source_mode=" << (local ? "local" : "gcs")
-              << " download_s=" << download << " gunzip_s=" << elapsed(decompressing)
-              << " gzip_bytes=" << fs::file_size(archive) << " input_bytes=" << fs::file_size(jsonl)
-              << " workers=" << workers << std::endl;
-    processJsonl(jsonl, game->account, workers);
+    std::vector<Shard> shards;
+    for (int i = 3; i < inputEnd; ++i) {
+        std::string name = argv[i];
+        fs::path archive;
+        std::string source;
+        if (local) {
+            archive = fs::canonical(name);
+            if (!fs::is_regular_file(archive)) throw std::runtime_error("Missing input archive");
+            source = archive.string();
+        } else {
+            if (name.size() != 22 || !name.starts_with("events_") || !name.ends_with(".gz") ||
+                name.substr(7,12).find_first_not_of("0123456789") != std::string::npos)
+                throw std::runtime_error("Expected events_<12 digits>.gz");
+            archive = work.path / name;
+            source = "gs://" + game->bucket + "/" + argv[2] + "/" + game->dataset + "/" + name;
+        }
+        if (!shards.empty() && (source == shards.front().source ||
+            (local && fs::equivalent(archive, shards.front().archive))))
+            throw std::runtime_error("Duplicate shard");
+        shards.push_back({source, archive, work.path / (std::to_string(i) + ".jsonl")});
+    }
+
+    processShards(shards, game->account, workers, [&](const Shard &shard) {
+        const double startOffset = elapsed(start);
+        double download = 0;
+        if (!local) {
+            auto downloading = Clock::now();
+            run({"gcloud", "storage", "cp", "--quiet", "--do-not-decompress", shard.source, shard.archive.string()});
+            download = elapsed(downloading);
+        }
+        auto decompressing = Clock::now();
+        run({"gzip", "-dc", "--", shard.archive.string()}, shard.jsonl);
+        std::osyncstream(std::cout) << "source=" << shard.source << " start_offset_s=" << startOffset
+                  << " download_s=" << download
+                  << " gunzip_s=" << elapsed(decompressing) << " gzip_bytes=" << fs::file_size(shard.archive)
+                  << " input_bytes=" << fs::file_size(shard.jsonl) << " workers=" << workers << '\n';
+    });
     reportMemory("end");
     std::cout << "total_s=" << elapsed(start) << '\n';
     return 0;
