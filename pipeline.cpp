@@ -27,6 +27,7 @@
 namespace {
 constexpr size_t PartitionCount = 40;
 constexpr size_t BlockBytes = 1024 * 1024;
+constexpr size_t LocalMergeBytes = 8 * 1024 * 1024;
 constexpr size_t BatchBytes = 100 * 1024 * 1024;
 constexpr auto ShardStartDelay = std::chrono::seconds(2);
 
@@ -86,8 +87,10 @@ void scanNewlines(const char *data, size_t start, size_t end, Fn onNewline) {
     for (; start < end; ++start) if (data[start] == '\n') onNewline(start);
 }
 
-Worker convert(const char *data, size_t start, size_t end, int account) {
+template<class Merge>
+Worker convert(const char *data, size_t start, size_t end, int account, Merge merge) {
     Worker result;
+    size_t pendingBytes = 0;
     eventcore::FirebaseReformat formatter;
     simdjson::ondemand::parser parser;
     std::vector<int8_t> scratch;
@@ -124,8 +127,15 @@ Worker convert(const char *data, size_t start, size_t end, int account) {
         }
         scanNewlines(data, start, blockEnd, convertRow);
         if (blockEnd == end && rowStart < end) convertRow(end);
-        for (const auto &[partition, row] : formatted) result.local[partition].append(row);
+        for (const auto &[partition, row] : formatted) {
+            result.local[partition].append(row);
+            pendingBytes += row.size();
+        }
         formatted.clear();
+        if (pendingBytes >= LocalMergeBytes || blockEnd == end) {
+            merge(result.local);
+            pendingBytes = 0;
+        }
         // Keep the current block until the next one finishes. A row spanning
         // more than two blocks still needs its input back to rowStart.
         size_t consumed = blockEnd == end ? end : std::min(start, rowStart);
@@ -267,9 +277,10 @@ Counts processFile(const Shard &shard, int account, unsigned workers, GlobalPart
     std::vector<std::future<Counts>> jobs;
     for (auto [first, last] : ranges) {
         jobs.push_back(std::async(std::launch::async, [&, first, last] {
-            auto worker = convert(input.data, first, last, account);
-            for (size_t id = 0; id < PartitionCount; ++id)
-                mergeLocal(worker.local[id], globals[id], id, sink);
+            auto worker = convert(input.data, first, last, account, [&](auto &local) {
+                for (size_t id = 0; id < PartitionCount; ++id)
+                    mergeLocal(local[id], globals[id], id, sink);
+            });
             if (remaining.fetch_sub(1) == 1) log.record(shard.source);
             return Counts{worker.rows, worker.failed, worker.missingId};
         }));
