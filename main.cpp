@@ -71,7 +71,7 @@ int main(int argc, char **argv) try {
         "firebase-big-uploader GAME --local-gz PATH [MORE.gz ...] [WORKERS_PER_FILE]\n";
     if (argc == 2 && std::string(argv[1]) == "--help") { std::cout << help; return 0; }
     if (argc < 4) throw std::runtime_error(help);
-    unsigned workers = 4;
+    unsigned workers = 1;
     int inputEnd = argc;
     if (argc > 4 && !std::string_view(argv[argc - 1]).ends_with(".gz")) {
         std::string_view arg(argv[--inputEnd]);
@@ -79,7 +79,7 @@ int main(int argc, char **argv) try {
         if (err != std::errc{} || pos != arg.data() + arg.size() || workers == 0)
             throw std::runtime_error("WORKERS must be a positive integer");
     }
-    if (inputEnd - 3 > 6) throw std::runtime_error("Expected at most six shards");
+    if (inputEnd - 3 > 12) throw std::runtime_error("Expected at most twelve shards");
     const Game *game = nullptr;
     for (const auto &candidate : games) if (candidate.name == argv[1]) game = &candidate;
     if (!game) throw std::runtime_error("Unknown game");
@@ -119,19 +119,27 @@ int main(int argc, char **argv) try {
     }
 
     processShards(shards, game->account, workers, [&](const Shard &shard) {
-        const double startOffset = elapsed(start);
-        double download = 0;
-        if (!local) {
-            auto downloading = Clock::now();
+        const auto downloading = Clock::now();
+        if (!local)
             run({"gcloud", "storage", "cp", "--quiet", "--do-not-decompress", shard.source, shard.archive.string()});
-            download = elapsed(downloading);
-        }
-        auto decompressing = Clock::now();
+        const auto done = Clock::now();
+        std::osyncstream(std::cout) << std::fixed << std::setprecision(6)
+            << "download_source=" << shard.source
+            << " start_offset_s=" << std::chrono::duration<double>(downloading - start).count()
+            << " ready_offset_s=" << std::chrono::duration<double>(done - start).count()
+            << " download_s=" << (local ? 0.0 : std::chrono::duration<double>(done - downloading).count())
+            << " gzip_bytes=" << fs::file_size(shard.archive) << '\n';
+    }, [&](const Shard &shard) {
+        const auto decompressing = Clock::now();
         run({"gzip", "-dc", "--", shard.archive.string()}, shard.jsonl);
-        std::osyncstream(std::cout) << "source=" << shard.source << " start_offset_s=" << startOffset
-                  << " download_s=" << download
-                  << " gunzip_s=" << elapsed(decompressing) << " gzip_bytes=" << fs::file_size(shard.archive)
-                  << " input_bytes=" << fs::file_size(shard.jsonl) << " workers=" << workers << '\n';
+        const auto ready = Clock::now();
+        std::osyncstream(std::cout) << std::fixed << std::setprecision(6)
+            << "source=" << shard.source
+            << " gunzip_start_offset_s=" << std::chrono::duration<double>(decompressing - start).count()
+            << " gunzip_s=" << std::chrono::duration<double>(ready - decompressing).count()
+            << " jsonl_ready_offset_s=" << std::chrono::duration<double>(ready - start).count()
+            << " input_bytes=" << fs::file_size(shard.jsonl)
+            << " workers=" << workers << '\n';
     });
     reportMemory("end");
     std::cout << "total_s=" << elapsed(start) << '\n';

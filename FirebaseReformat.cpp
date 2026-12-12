@@ -170,12 +170,14 @@ std::pair<std::string, bool> eventcore::FirebaseReformat::reformatRow(
                             }
 
                             if (!ok) {
-                                auto stringValue =
-                                    param["value"]["string_value"].get_string().value();
+                                auto field = param["value"]["string_value"].value();
+                                // Keep the quoted input before get_string() consumes the field.
+                                auto rawToken = field.raw_json_token();
+                                auto stringValue = field.get_string().value();
                                 if (looks_like_json_object(stringValue)) {
                                     ss << stringValue;
                                 } else {
-                                    ss << param["value"]["string_value"].value();
+                                    ss << simdjson::trim(rawToken);
                                 }
                             }
                             ok = true;

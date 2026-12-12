@@ -16,7 +16,6 @@
 #include <mutex>
 #include <span>
 #include <syncstream>
-#include <thread>
 #include <utility>
 #include <stdexcept>
 #include <system_error>
@@ -27,9 +26,8 @@
 namespace {
 constexpr size_t PartitionCount = 40;
 constexpr size_t BlockBytes = 1024 * 1024;
-constexpr size_t LocalMergeBytes = 8 * 1024 * 1024;
+constexpr size_t LocalMergeBytes = 10 * 1024 * 1024;
 constexpr size_t BatchBytes = 100 * 1024 * 1024;
-constexpr auto ShardStartDelay = std::chrono::seconds(2);
 
 struct Mapping {
     size_t size;
@@ -187,7 +185,8 @@ void compressAndUpload(Batch batch, size_t id, size_t sequence, UploadSink &sink
     sink.uploadToS3(id, sequence, batch.rows, batch.bytes.size(), {dest.get(), size});
 }
 
-void mergeLocal(Partition &local, GlobalPartition &global, size_t id, UploadSink &sink) {
+double mergeLocal(Partition &local, GlobalPartition &global, size_t id, UploadSink &sink) {
+    double compressionSeconds = 0;
     size_t first = 0, offset = 0;
     while (first < local.ends.size()) {
         Batch sealed;
@@ -216,9 +215,12 @@ void mergeLocal(Partition &local, GlobalPartition &global, size_t id, UploadSink
             sealed = std::exchange(open, Batch{});
             sequence = ++global.batches;
         }
+        auto compressStart = Clock::now();
         compressAndUpload(std::move(sealed), id, sequence, sink);
+        compressionSeconds += elapsed(compressStart);
     }
     local = {};
+    return compressionSeconds;
 }
 
 struct MergedLog {
@@ -246,10 +248,14 @@ struct MergedLog {
 
 struct Counts {
     size_t rows = 0, failed = 0, missingId = 0;
+    double convertSeconds = 0, mergeSeconds = 0, compressionSeconds = 0;
     Counts &operator+=(const Counts &other) {
         rows += other.rows;
         failed += other.failed;
         missingId += other.missingId;
+        convertSeconds += other.convertSeconds;
+        mergeSeconds += other.mergeSeconds;
+        compressionSeconds += other.compressionSeconds;
         return *this;
     }
 };
@@ -277,12 +283,18 @@ Counts processFile(const Shard &shard, int account, unsigned workers, GlobalPart
     std::vector<std::future<Counts>> jobs;
     for (auto [first, last] : ranges) {
         jobs.push_back(std::async(std::launch::async, [&, first, last] {
+            const auto workerStart = Clock::now();
+            double mergeAndCompress = 0, compression = 0;
             auto worker = convert(input.data, first, last, account, [&](auto &local) {
+                const auto mergeStart = Clock::now();
                 for (size_t id = 0; id < PartitionCount; ++id)
-                    mergeLocal(local[id], globals[id], id, sink);
+                    compression += mergeLocal(local[id], globals[id], id, sink);
+                mergeAndCompress += elapsed(mergeStart);
             });
+            const double conversion = elapsed(workerStart) - mergeAndCompress;
             if (remaining.fetch_sub(1) == 1) log.record(shard.source);
-            return Counts{worker.rows, worker.failed, worker.missingId};
+            return Counts{worker.rows, worker.failed, worker.missingId, conversion,
+                          mergeAndCompress - compression, compression};
         }));
     }
     if (ranges.empty()) log.record(shard.source);
@@ -290,6 +302,8 @@ Counts processFile(const Shard &shard, int account, unsigned workers, GlobalPart
     for (auto &job : jobs) total += job.get();
     std::osyncstream(std::cout) << "merged_source=" << shard.source << " rows=" << total.rows
         << " converted=" << total.rows - total.failed << " failed=" << total.failed
+        << " worker_convert_s=" << total.convertSeconds << " worker_merge_s=" << total.mergeSeconds
+        << " worker_compress_upload_s=" << total.compressionSeconds
         << " read_convert_merge_s=" << elapsed(start) << '\n';
     return total;
 }
@@ -310,17 +324,32 @@ void reportMemory(const char *stage) {
 }
 
 void processShards(const std::vector<Shard> &shards, int account, unsigned workers,
-                   const std::function<void(const Shard &)> &prepare) {
+                   const std::function<void(const Shard &)> &download,
+                   const std::function<void(const Shard &)> &decompress) {
     GlobalPartitions globals;
     UploadSink sink;
     MergedLog log;
     std::vector<std::future<Counts>> files;
+    constexpr size_t groupSize = 4;
+    std::vector<std::future<void>> groupReady;
     for (const auto &shard : shards) {
-        if (!files.empty()) std::this_thread::sleep_for(ShardStartDelay);
-        files.push_back(std::async(std::launch::async, [&shard, &prepare, &globals, &sink, &log, account, workers] {
-            prepare(shard);
+        std::promise<void> jsonlReady;
+        groupReady.push_back(jsonlReady.get_future());
+        files.push_back(std::async(std::launch::async, [&, jsonlReady = std::move(jsonlReady)]() mutable {
+            try {
+                download(shard);
+                decompress(shard);
+            } catch (...) {
+                jsonlReady.set_exception(std::current_exception());
+                throw;
+            }
+            jsonlReady.set_value();
             return processFile(shard, account, workers, globals, sink, log);
         }));
+        if (groupReady.size() == groupSize) {
+            for (auto &ready : groupReady) ready.get();
+            groupReady.clear();
+        }
     }
     Counts total;
     for (auto &file : files) total += file.get();

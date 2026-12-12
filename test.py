@@ -1,6 +1,7 @@
-"""Offline regression tests for up to six shards. Run after make."""
+"""Offline regression tests for up to twelve shards. Run after make."""
 import gzip
 import json
+import os
 import re
 import subprocess
 import tempfile
@@ -44,18 +45,27 @@ with tempfile.TemporaryDirectory() as directory:
 
     b.write_bytes(gzip.compress(b""))
     shards = [a, b]
-    for name in ("c.gz", "d.gz", "e.gz", "f.gz"):
-        shard = Path(directory) / name
+    for i in range(2, 12):
+        shard = Path(directory) / f"shard-{i}.gz"
         shard.write_bytes(gzip.compress(b""))
         shards.append(shard)
     default_run = run(shards, None, shards)
-    assert len(re.findall(r" workers=4$", default_run, re.M)) == 6
+    assert len(re.findall(r" workers=1$", default_run, re.M)) == 12
+    starts = {source: float(start) for source, start in re.findall(
+        r"^download_source=(\S+) start_offset_s=(\S+)", default_run, re.M)}
+    jsonl_ready = {source: float(ready) for source, ready in re.findall(
+        r"^source=(\S+) .* jsonl_ready_offset_s=(\S+)", default_run, re.M)}
+    for i in (4, 8):
+        assert min(starts[str(s)] for s in shards[i:i+4]) >= max(
+            jsonl_ready[str(s)] for s in shards[i-4:i])
     assert batches(reference) == batches(default_run)
     assert "batches=0" in run([b], 14, [b])
     b.write_bytes(gzip.compress(event("abc").encode())[:-3])
     run([a, b], 1, [a], success=False)
     run([a, b, b], 4, success=False)
-    run([*shards, a], None, success=False)
+    extra = Path(directory) / "extra.gz"
+    extra.write_bytes(gzip.compress(b""))
+    run([*shards, extra], None, success=False)
 
     # Each shard alone fits. Together they must seal one batch during merge
     # and leave the rest in the same partition until final flush.
@@ -75,5 +85,42 @@ with tempfile.TemporaryDirectory() as directory:
     remaining = 2 * rows_per_shard - capacity
     assert batches(both) == [(11, 1, capacity, capacity * size),
                              (11, 2, remaining, remaining * size)]
+
+# A download or gunzip failure must prevent the next group from starting.
+with tempfile.TemporaryDirectory() as directory:
+    work = Path(directory)
+    fake = work / "gcloud"
+    fake.write_text("""#!/usr/bin/env python3
+import gzip, sys, time
+from pathlib import Path
+uri, destination = sys.argv[-2:]
+name = Path(uri).name
+Path(name + ".started").touch()
+if name == "events_000000000005.gz":
+    # Shard 002 must be able to finish processing while download 005 is pending.
+    first = "events_000000000002.gz"
+    for _ in range(500):
+        if any(first in f.read_text() for f in Path.cwd().glob("merged-*.txt")):
+            break
+        time.sleep(0.01)
+    else:
+        sys.exit(2)
+    Path("gate-tested").touch()
+    if Path.cwd().name == "download":
+        sys.exit(1)
+    Path(destination).write_bytes(b"invalid gzip")
+    sys.exit(0)
+Path(destination).write_bytes(gzip.compress(b""))
+""")
+    fake.chmod(0o700)
+    names = [f"events_{i:012d}.gz" for i in range(2, 8)]
+    env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", COLONY_GCP_CREDENTIAL=str(fake))
+    for stage in ("download", "gunzip"):
+        case = work / stage
+        case.mkdir()
+        failed = subprocess.run([APP, "colony", "2026-12-08", *names], cwd=case, env=env,
+                                capture_output=True, text=True, timeout=15)
+        assert failed.returncode != 0 and (case / "gate-tested").exists(), failed.stderr
+        assert sorted(f.stem for f in case.glob("*.started")) == names[:4]
 
 print("Passed shard completion, error handling, shared partitions and 100 MiB batch splitting.")

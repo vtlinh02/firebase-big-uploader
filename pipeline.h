@@ -17,5 +17,6 @@ struct Shard {
 };
 
 void processShards(const std::vector<Shard> &shards, int account, unsigned workers,
-                   const std::function<void(const Shard &)> &prepare);
+                   const std::function<void(const Shard &)> &download,
+                   const std::function<void(const Shard &)> &decompress);
 void reportMemory(const char *stage);
