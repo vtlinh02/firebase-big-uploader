@@ -28,8 +28,8 @@ def checked_batches(archive, workers):
 
 with tempfile.TemporaryDirectory() as directory:
     archive = Path(directory) / "events.gz"
-    # The long event crosses a page boundary; the last line has no trailing LF.
-    records = [event("abc"), event(None), "{", event("abc", "x" * (1024 * 1024)),
+    # The long event spans more than two processing blocks; the last line has no trailing LF.
+    records = [event("abc"), event(None), "{", event("abc", "x" * (3 * 1024 * 1024)),
                event(""), event("abc"), event("a")]
     archive.write_bytes(gzip.compress("\n".join(records).encode()))
     batches = checked_batches(archive, 1)

@@ -19,7 +19,7 @@
 
 namespace {
 constexpr size_t PartitionCount = 50;
-constexpr size_t PageBytes = 1024 * 1024;
+constexpr size_t BlockBytes = 1024 * 1024;
 constexpr size_t BatchBytes = 210 * 1024 * 1024;
 
 struct Mapping {
@@ -104,19 +104,31 @@ Worker convert(const char *data, size_t start, size_t end, int account) {
 
     const long osPage = sysconf(_SC_PAGESIZE);
     if (osPage <= 0) throw std::runtime_error("Cannot determine mmap page size");
+    // Only advise on whole OS pages inside this worker's byte range.
+    size_t discardFrom = start + (osPage - start % osPage) % osPage;
     while (start < end) {
-        size_t pageEnd = start + std::min(end - start, PageBytes);
-        if (pageEnd < end) {
-            size_t aligned = pageEnd - pageEnd % osPage;
-            size_t nextEnd = pageEnd + std::min(end - pageEnd, PageBytes);
+        size_t blockEnd = start + std::min(end - start, BlockBytes);
+        if (blockEnd < end) {
+            size_t aligned = blockEnd - blockEnd % osPage;
+            size_t nextEnd = blockEnd + std::min(end - blockEnd, BlockBytes);
             // Advisory read-ahead. mmap on demand also works if the kernel declines the hint.
             madvise(const_cast<char *>(data + aligned), nextEnd - aligned, MADV_WILLNEED);
         }
-        scanNewlines(data, start, pageEnd, convertRow);
-        if (pageEnd == end && rowStart < end) convertRow(end);
+        scanNewlines(data, start, blockEnd, convertRow);
+        if (blockEnd == end && rowStart < end) convertRow(end);
         for (const auto &[partition, row] : formatted) result.local[partition].append(row);
         formatted.clear();
-        start = pageEnd;
+        // Keep the current block until the next one finishes. A row spanning
+        // more than two blocks still needs its input back to rowStart.
+        size_t consumed = blockEnd == end ? end : std::min(start, rowStart);
+        size_t discardEnd = consumed - consumed % osPage;
+        if (discardEnd > discardFrom) {
+            if (madvise(const_cast<char *>(data + discardFrom), discardEnd - discardFrom,
+                        MADV_DONTNEED) != 0)
+                throw std::system_error(errno, std::generic_category(), "madvise(MADV_DONTNEED)");
+            discardFrom = discardEnd;
+        }
+        start = blockEnd;
     }
     return result;
 }

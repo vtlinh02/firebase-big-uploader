@@ -27,7 +27,7 @@ Chương trình dựng URI `gs://<bucket>/<ngày>/<dataset>/<shard>`, gọi `gcl
 
 ## Xử lý và số đo
 
-Mặc định 14 worker. Mỗi worker đọc một đoạn mmap có ranh giới trùng đầu dòng, quét dấu xuống dòng bằng SIMD theo khối 1 MiB và gợi ý kernel đọc trước khối tiếp theo. Mỗi dòng được parse bằng simdjson và convert bằng formatter riêng của worker. ID được hash bằng FNV-1a 64-bit trên các byte UTF-8 rồi lấy modulo 50. ID thiếu, rỗng hoặc không phải chuỗi đi vào partition 0 và được đếm trong `empty_or_missing_id`. Formatter bỏ qua và đếm dòng chuyển đổi lỗi.
+Mặc định 14 worker. Mỗi worker đọc một đoạn mmap có ranh giới trùng đầu dòng, quét dấu xuống dòng bằng SIMD theo khối 1 MiB và gợi ý kernel đọc trước khối tiếp theo. Sau khi xử lý xong một khối, worker dùng `MADV_DONTNEED` trên các trang bộ nhớ đã xử lý của khối trước. Nếu một dòng kéo dài qua nhiều khối, worker giữ các trang chứa dòng đó đến khi convert xong. Khi worker hoàn tất, nó báo bỏ cả các trang trọn vẹn còn lại trong đoạn của mình. Linux vẫn có thể giữ dữ liệu trong page cache của file. Mỗi dòng được parse bằng simdjson và convert bằng formatter riêng của worker. ID được hash bằng FNV-1a 64-bit trên các byte UTF-8 rồi lấy modulo 50. ID thiếu, rỗng hoặc không phải chuỗi đi vào partition 0 và được đếm trong `empty_or_missing_id`. Formatter bỏ qua và đếm dòng chuyển đổi lỗi.
 
 Sau khi tất cả worker hoàn tất, chương trình merge từng partition theo thứ tự đoạn nguồn, giữ trọn từng event, đóng batch tối đa 210 MiB trước nén và dùng Zstd mức 9. Một event đơn lẻ vượt ngưỡng sẽ làm chương trình báo lỗi. Mỗi batch in partition, số dòng, byte trước/sau nén. Lệnh thành công khi hoàn thành cả shard và tổng số event trong các batch khớp số dòng convert thành công.
 
