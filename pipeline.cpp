@@ -27,7 +27,7 @@ namespace {
 constexpr size_t PartitionCount = 40;
 constexpr size_t BlockBytes = 1024 * 1024;
 constexpr size_t DiscardInputBytes = 5 * BlockBytes;
-constexpr size_t LocalMergeInputBytes = 10 * BlockBytes;
+constexpr size_t LocalMergeInputBytes = 16 * BlockBytes;
 constexpr size_t BatchBytes = 100 * 1024 * 1024;
 
 struct Mapping {

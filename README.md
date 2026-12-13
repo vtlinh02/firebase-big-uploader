@@ -1,6 +1,6 @@
 # Firebase Big Uploader
 
-Chương trình C++20 cho Linux/EC2 xử lý tối đa 12 shard Firebase của cùng một game và ngày export trong mỗi lượt chạy. Formatter và simdjson nằm trong thư mục này. Bản đo nén dữ liệu thật bằng Zstd và mô phỏng upload S3 trong bộ nhớ.
+Chương trình C++20 cho Linux/EC2 xử lý tối đa 16 shard Firebase của cùng một game và ngày export trong mỗi lượt chạy. Formatter và simdjson nằm trong thư mục này. Bản đo nén dữ liệu thật bằng Zstd và mô phỏng upload S3 trong bộ nhớ.
 
 ## Build và chạy
 
@@ -25,7 +25,7 @@ Cấu hình game trong `games.h`. Với Colony, đặt service-account JSON tạ
 
 Mỗi worker đọc một đoạn mmap có ranh giới trùng đầu dòng, quét dấu xuống dòng bằng SIMD theo khối 1 MiB và gợi ý kernel đọc trước khối kế tiếp. Sau mỗi 5 khối và ở cuối đoạn được giao, worker dùng `MADV_DONTNEED` cho các trang đã xử lý. Trong lúc quét, worker giữ các trang của khối hiện tại và phần dòng đang đọc dở. Mỗi worker có parser simdjson, formatter và 40 partition local riêng. ID được hash bằng FNV-1a 64-bit trên các byte UTF-8 rồi lấy modulo 40. ID thiếu, rỗng hoặc không phải chuỗi đi vào partition 0. Dòng convert lỗi được bỏ qua và đếm trong `failed`.
 
-Sau mỗi 10 MiB JSONL đã quét trong đoạn được giao, worker merge toàn bộ event hoàn chỉnh trong các partition local vào các partition global tương ứng. Dòng vắt qua mốc merge được xử lý khi tìm thấy điểm kết thúc. Khi hết đoạn được giao, worker merge cả phần còn dư trước khi báo hoàn tất. Mỗi partition global có một mutex. Worker chuyển quyền sở hữu buffer khi batch global đang rỗng và append nguyên buffer local vào batch đang có dữ liệu. Thứ tự event giữa các worker phụ thuộc lịch chạy.
+Sau mỗi 16 MiB JSONL đã quét trong đoạn được giao, worker merge toàn bộ event hoàn chỉnh trong các partition local vào các partition global tương ứng. Dòng vắt qua mốc merge được xử lý khi tìm thấy điểm kết thúc. Khi hết đoạn được giao, worker merge cả phần còn dư trước khi báo hoàn tất. Mỗi partition global có một mutex. Worker chuyển quyền sở hữu buffer khi batch global đang rỗng và append nguyên buffer local vào batch đang có dữ liệu. Thứ tự event giữa các worker phụ thuộc lịch chạy.
 
 Sau khi nhận cả buffer local, nếu batch global có ít nhất 100 MiB dữ liệu thô, worker tách nguyên batch ra và nén Zstd mức 9 trong khi giữ mutex của partition đó. Kích thước batch có thể vượt 100 MiB vì worker giữ nguyên buffer vừa append. Khi nén thành công, worker nhả mutex, giải phóng buffer thô và gọi `uploadToS3()` mô phỏng. Buffer nén được giải phóng khi hàm upload trả về. Sau khi tất cả các file hoàn tất, chương trình nén các batch còn lại, rồi đối chiếu số event trong các batch với số dòng convert thành công.
 

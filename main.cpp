@@ -79,7 +79,7 @@ int main(int argc, char **argv) try {
         if (err != std::errc{} || pos != arg.data() + arg.size() || workers == 0)
             throw std::runtime_error("WORKERS must be a positive integer");
     }
-    if (inputEnd - 3 > 12) throw std::runtime_error("Expected at most twelve shards");
+    if (inputEnd - 3 > 16) throw std::runtime_error("Expected at most 16 shards");
     const Game *game = nullptr;
     for (const auto &candidate : games) if (candidate.name == argv[1]) game = &candidate;
     if (!game) throw std::runtime_error("Unknown game");

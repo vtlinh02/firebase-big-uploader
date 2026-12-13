@@ -1,4 +1,4 @@
-"""Offline regression tests for up to twelve shards. Run after make."""
+"""Offline regression tests for up to 16 shards. Run after make."""
 import gzip
 import json
 import os
@@ -45,15 +45,15 @@ with tempfile.TemporaryDirectory() as directory:
 
     b.write_bytes(gzip.compress(b""))
     shards = [a, b]
-    for i in range(2, 12):
+    for i in range(2, 16):
         shard = Path(directory) / f"shard-{i}.gz"
         shard.write_bytes(gzip.compress(b""))
         shards.append(shard)
     default_run = run(shards, None, shards)
-    assert len(re.findall(r" workers=1$", default_run, re.M)) == 12
+    assert len(re.findall(r" workers=1$", default_run, re.M)) == 16
     downloads = {source: (float(start), float(ready)) for source, start, ready in re.findall(
         r"^download_source=(\S+) start_offset_s=(\S+) ready_offset_s=(\S+)", default_run, re.M)}
-    for i in (4, 8):
+    for i in (4, 8, 12):
         assert min(downloads[str(s)][0] for s in shards[i:i+4]) >= max(
             downloads[str(s)][1] for s in shards[i-4:i])
     assert batches(reference) == batches(default_run)
@@ -65,7 +65,7 @@ with tempfile.TemporaryDirectory() as directory:
     extra.write_bytes(gzip.compress(b""))
     run([*shards, extra], None, success=False)
 
-    # The newline of some events lands after a 10 MiB input boundary.
+    # The newline of some events lands after a 16 MiB input boundary.
     row = (event("abc", "x" * MIB) + "\n").encode()
     rows_per_shard = 60
     total_rows = 2 * rows_per_shard
@@ -77,7 +77,7 @@ with tempfile.TemporaryDirectory() as directory:
     size, remainder = divmod(one[3], rows_per_shard)
     assert one[:3] == (11, 1, rows_per_shard) and remainder == 0
 
-    merge_rows = [offset // len(row) for offset in range(10 * MIB, total_rows * len(row), 10 * MIB)]
+    merge_rows = [offset // len(row) for offset in range(16 * MIB, total_rows * len(row), 16 * MIB)]
     sealed_rows = next(count for count in merge_rows if count * size >= 100 * MIB)
     assert sealed_rows * size > 100 * MIB
     remaining = total_rows - sealed_rows
@@ -143,4 +143,4 @@ sys.stdout.buffer.write(gzip.decompress(archive.read_bytes()))
         expected = names[:4] if stage == "download" else names
         assert sorted(f.stem for f in case.glob("*.started")) == expected
 
-print("Passed shard completion, error handling, 10 MiB input merges and whole-batch compression.")
+print("Passed shard completion, error handling, 16 MiB input merges and whole-batch compression.")
