@@ -3,18 +3,20 @@
 #include <zstd.h>
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <experimental/simd>
 #include <fcntl.h>
 #include <fstream>
 #include <future>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <mutex>
-#include <span>
+#include <thread>
 #include <syncstream>
 #include <utility>
 #include <stdexcept>
@@ -24,11 +26,11 @@
 #include <unistd.h>
 
 namespace {
-constexpr size_t PartitionCount = 40;
+constexpr size_t PartitionCount = 50;
 constexpr size_t BlockBytes = 1024 * 1024;
-constexpr size_t DiscardInputBytes = 5 * BlockBytes;
+constexpr size_t DiscardInputBytes = 4 * BlockBytes;
 constexpr size_t LocalMergeInputBytes = 16 * BlockBytes;
-constexpr size_t BatchBytes = 100 * 1024 * 1024;
+constexpr size_t BatchBytes = 210 * 1024 * 1024;
 
 struct Mapping {
     size_t size;
@@ -129,9 +131,6 @@ Worker convert(const char *data, size_t start, size_t end, int account, Merge me
             ++local.rows;
         }
         formatted.clear();
-        if (atEnd || scannedBytes % LocalMergeInputBytes == 0) {
-            merge(result.local);
-        }
         if (atEnd || scannedBytes % DiscardInputBytes == 0) {
             // Keep the current block and the start of any unfinished row until they are safe to discard.
             size_t consumed = atEnd ? end : std::min(start, rowStart);
@@ -142,6 +141,9 @@ Worker convert(const char *data, size_t start, size_t end, int account, Merge me
                     throw std::system_error(errno, std::generic_category(), "madvise(MADV_DONTNEED)");
                 discardFrom = discardEnd;
             }
+        }
+        if (atEnd || scannedBytes % LocalMergeInputBytes == 0) {
+            merge(result.local);
         }
         start = blockEnd;
     }
@@ -154,43 +156,113 @@ struct GlobalPartition {
     size_t batches = 0;
 };
 
-struct UploadSink {
-    std::mutex mutex;
-    size_t rows = 0, raw = 0, compressed = 0, batches = 0;
+struct BatchJob {
+    size_t partition, sequence, rows;
+    std::string bytes;
+};
 
-    void uploadToS3(size_t id, size_t sequence, size_t count, size_t rawBytes,
-                    std::span<const char> payload) {
-        // Simulated upload. The caller owns the payload until this call returns.
-        std::lock_guard lock(mutex);
-        rows += count;
-        raw += rawBytes;
-        compressed += payload.size();
-        ++batches;
-        std::osyncstream(std::cout) << "partition=" << id << " batch=" << sequence
-            << " rows=" << count << " raw_bytes=" << rawBytes << " zstd_bytes=" << payload.size() << '\n';
+// The compression queue is unbounded. The threads are destroyed first, while the
+// queue, condition variable and callback are still alive (also on unwind).
+class BatchPool {
+    std::mutex mutex;
+    std::condition_variable_any ready;
+    std::deque<BatchJob> pending;
+    size_t queuedBytes = 0, peakBytes = 0;
+    bool closed = false;
+    std::exception_ptr error;
+    std::function<void(BatchJob)> handle;
+    std::vector<std::jthread> threads;
+
+    void run(std::stop_token stop) {
+        try {
+            for (;;) {
+                BatchJob job;
+                {
+                    std::unique_lock lock(mutex);
+                    ready.wait(lock, stop, [&] { return closed || error || !pending.empty(); });
+                    if (stop.stop_requested() || error || pending.empty()) return;
+                    queuedBytes -= pending.front().bytes.size();
+                    job = std::move(pending.front());
+                    pending.pop_front();
+                }
+                handle(std::move(job));
+            }
+        } catch (...) {
+            {
+                std::lock_guard lock(mutex);
+                if (!error) error = std::current_exception();
+            }
+            ready.notify_all();
+        }
+    }
+
+public:
+    BatchPool(size_t count, std::function<void(BatchJob)> callback) : handle(std::move(callback)) {
+        for (size_t i = 0; i < count; ++i)
+            threads.emplace_back([this](std::stop_token stop) { run(stop); });
+    }
+
+    void submit(BatchJob job) {
+        {
+            std::lock_guard lock(mutex);
+            if (error) std::rethrow_exception(error);
+            pending.push_back(std::move(job));
+            queuedBytes += pending.back().bytes.size();
+            peakBytes = std::max(peakBytes, queuedBytes);
+        }
+        ready.notify_one();
+    }
+
+    // Called after every producer of this queue has finished.
+    size_t finish() {
+        {
+            std::lock_guard lock(mutex);
+            closed = true;
+        }
+        ready.notify_all();
+        for (auto &thread : threads) thread.join();
+        if (error) std::rethrow_exception(error);
+        return peakBytes;
     }
 };
 
-void compressAndUpload(Batch batch, size_t id, size_t sequence, UploadSink &sink,
-                       std::unique_lock<std::mutex> partitionLock = {}) {
-    const size_t rawBytes = batch.bytes.size();
-    size_t bound = ZSTD_compressBound(rawBytes);
+struct CompressionStats {
+    Clock::time_point start;
+    std::mutex mutex;
+    size_t rows = 0, raw = 0, compressed = 0, batches = 0;
+    Clock::time_point lastBatch{};
+
+    void record(const BatchJob &job, size_t rawBytes, size_t compressedBytes) {
+        std::lock_guard lock(mutex);
+        lastBatch = Clock::now();
+        rows += job.rows;
+        raw += rawBytes;
+        compressed += compressedBytes;
+        ++batches;
+        std::osyncstream(std::cout) << "partition=" << job.partition << " batch=" << job.sequence
+            << " rows=" << job.rows << " raw_bytes=" << rawBytes << " zstd_bytes=" << compressedBytes
+            << " compressed_offset_s=" << std::chrono::duration<double>(lastBatch - start).count() << '\n';
+    }
+};
+
+void compressBatch(BatchJob job, CompressionStats &stats) {
+    const size_t rawBytes = job.bytes.size();
+    const size_t bound = ZSTD_compressBound(rawBytes);
     auto dest = std::make_unique_for_overwrite<char[]>(bound);
-    size_t size = ZSTD_compress(dest.get(), bound, batch.bytes.data(), rawBytes, 9);
+    const size_t size = ZSTD_compress(dest.get(), bound, job.bytes.data(), rawBytes, 9);
     if (ZSTD_isError(size)) throw std::runtime_error(ZSTD_getErrorName(size));
-    if (partitionLock.owns_lock()) partitionLock.unlock();
-    std::string{}.swap(batch.bytes);
-    sink.uploadToS3(id, sequence, batch.rows, rawBytes, {dest.get(), size});
+    std::string{}.swap(job.bytes);
+    dest.reset();
+    stats.record(job, rawBytes, size);
 }
 
-double mergeLocal(Batch &local, GlobalPartition &global, size_t id, UploadSink &sink) {
-    if (local.rows == 0) return 0;
+void mergeLocal(Batch &local, GlobalPartition &global, size_t id, BatchPool &compression) {
+    if (local.rows == 0) return;
     Batch sealed;
     size_t sequence;
-    std::unique_lock lock(global.mutex, std::defer_lock);
     {
         auto incoming = std::exchange(local, Batch{});
-        lock.lock();
+        std::lock_guard lock(global.mutex);
         auto &open = global.open;
         if (open.rows == 0) {
             open = std::move(incoming);
@@ -198,19 +270,19 @@ double mergeLocal(Batch &local, GlobalPartition &global, size_t id, UploadSink &
             open.bytes.append(incoming.bytes);
             open.rows += incoming.rows;
         }
-        if (open.bytes.size() < BatchBytes) return 0;
+        if (open.bytes.size() < BatchBytes) return;
         sealed = std::exchange(open, Batch{});
         sequence = ++global.batches;
     }
-    const auto compressStart = Clock::now();
-    compressAndUpload(std::move(sealed), id, sequence, sink, std::move(lock));
-    return elapsed(compressStart);
+    compression.submit({id, sequence, sealed.rows, std::move(sealed.bytes)});
 }
 
 struct MergedLog {
     char path[24] = "merged-XXXXXX.txt";
     std::unique_ptr<FILE, int (*)(FILE *)> file{nullptr, fclose};
     std::mutex mutex;
+
+    Clock::time_point lastMerge{};
 
     MergedLog() {
         int fd = mkostemps(path, 4, O_CLOEXEC);
@@ -227,19 +299,19 @@ struct MergedLog {
         std::lock_guard lock(mutex);
         if (fprintf(file.get(), "merged\t%s\n", source.c_str()) < 0 || fflush(file.get()) != 0)
             throw std::system_error(errno, std::generic_category(), "write merge log");
+        lastMerge = Clock::now();
     }
 };
 
 struct Counts {
     size_t rows = 0, failed = 0, missingId = 0;
-    double convertSeconds = 0, mergeSeconds = 0, compressionSeconds = 0;
+    double convertSeconds = 0, mergeSeconds = 0;
     Counts &operator+=(const Counts &other) {
         rows += other.rows;
         failed += other.failed;
         missingId += other.missingId;
         convertSeconds += other.convertSeconds;
         mergeSeconds += other.mergeSeconds;
-        compressionSeconds += other.compressionSeconds;
         return *this;
     }
 };
@@ -247,8 +319,8 @@ struct Counts {
 using GlobalPartitions = std::array<GlobalPartition, PartitionCount>;
 
 Counts processFile(const Shard &shard, int account, unsigned workers, GlobalPartitions &globals,
-                   UploadSink &sink, MergedLog &log) {
-    auto start = Clock::now();
+                   BatchPool &compression, MergedLog &log,
+                   Clock::time_point runStart, Clock::time_point convertStart) {
     Mapping input(shard.jsonl);
     std::vector<std::pair<size_t, size_t>> ranges;
     size_t begin = 0;
@@ -263,32 +335,32 @@ Counts processFile(const Shard &shard, int account, unsigned workers, GlobalPart
         ranges.emplace_back(begin, cut);
         begin = cut;
     }
-    std::atomic<size_t> remaining(ranges.size());
     std::vector<std::future<Counts>> jobs;
     for (auto [first, last] : ranges) {
         jobs.push_back(std::async(std::launch::async, [&, first, last] {
             const auto workerStart = Clock::now();
-            double mergeAndCompress = 0, compression = 0;
+            double mergeSeconds = 0;
             auto worker = convert(input.data, first, last, account, [&](auto &local) {
                 const auto mergeStart = Clock::now();
                 for (size_t id = 0; id < PartitionCount; ++id)
-                    compression += mergeLocal(local[id], globals[id], id, sink);
-                mergeAndCompress += elapsed(mergeStart);
+                    mergeLocal(local[id], globals[id], id, compression);
+                mergeSeconds += elapsed(mergeStart);
             });
-            const double conversion = elapsed(workerStart) - mergeAndCompress;
-            if (remaining.fetch_sub(1) == 1) log.record(shard.source);
-            return Counts{worker.rows, worker.failed, worker.missingId, conversion,
-                          mergeAndCompress - compression, compression};
+            const double conversion = elapsed(workerStart) - mergeSeconds;
+            return Counts{worker.rows, worker.failed, worker.missingId, conversion, mergeSeconds};
         }));
     }
-    if (ranges.empty()) log.record(shard.source);
     Counts total;
     for (auto &job : jobs) total += job.get();
+    const auto merged = Clock::now();
+    log.record(shard.source);
     std::osyncstream(std::cout) << "merged_source=" << shard.source << " rows=" << total.rows
         << " converted=" << total.rows - total.failed << " failed=" << total.failed
         << " worker_convert_s=" << total.convertSeconds << " worker_merge_s=" << total.mergeSeconds
-        << " worker_compress_upload_s=" << total.compressionSeconds
-        << " read_convert_merge_s=" << elapsed(start) << '\n';
+        << " read_convert_merge_s=" << std::chrono::duration<double>(merged - convertStart).count()
+        << std::fixed << std::setprecision(6)
+        << " convert_start_offset_s=" << std::chrono::duration<double>(convertStart - runStart).count()
+        << " merge_done_offset_s=" << std::chrono::duration<double>(merged - runStart).count() << '\n';
     return total;
 }
 } // namespace
@@ -307,48 +379,117 @@ void reportMemory(const char *stage) {
     std::cout << '\n';
 }
 
-void processShards(const std::vector<Shard> &shards, int account, unsigned workers,
-                   const std::function<void(const Shard &)> &download,
-                   const std::function<void(const Shard &)> &decompress) {
+void processShards(const std::vector<Shard> &shards, int account, unsigned workers, Clock::time_point start,
+                   const std::function<void(const Shard &)> &prepare) {
     GlobalPartitions globals;
-    UploadSink sink;
+    CompressionStats stats{start};
+    BatchPool compression(16, [&](BatchJob job) { compressBatch(std::move(job), stats); });
     MergedLog log;
-    std::vector<std::future<Counts>> files;
-    constexpr size_t groupSize = 4;
-    std::vector<std::future<void>> downloads;
-    for (const auto &shard : shards) {
-        std::promise<void> downloaded;
-        downloads.push_back(downloaded.get_future());
-        files.push_back(std::async(std::launch::async, [&, downloaded = std::move(downloaded)]() mutable {
-            try {
-                download(shard);
-            } catch (...) {
-                downloaded.set_exception(std::current_exception());
-                throw;
-            }
-            downloaded.set_value();
-            decompress(shard);
-            return processFile(shard, account, workers, globals, sink, log);
-        }));
-        if (downloads.size() == groupSize) {
-            for (auto &completed : downloads) completed.get();
-            downloads.clear();
-        }
-    }
+    constexpr size_t prepareThreads = 4;
+    constexpr size_t convertThreads = 4;
+    constexpr size_t maxPrefetched = 8;
+    std::mutex stateMutex;
+    std::condition_variable_any stateChanged;
+    std::deque<size_t> ready;
+    size_t nextIndex = 0;
+    // A shard counts from reservation for download until a converter takes it.
+    size_t prefetched = 0;
     Counts total;
-    for (auto &file : files) total += file.get();
+    std::exception_ptr processingError;
+
+    auto prepareFiles = [&](std::stop_token stop) {
+        for (;;) {
+            size_t index;
+            {
+                std::unique_lock lock(stateMutex);
+                stateChanged.wait(lock, stop, [&] {
+                    return processingError || nextIndex == shards.size() || prefetched < maxPrefetched;
+                });
+                if (stop.stop_requested() || processingError || nextIndex == shards.size()) return;
+                index = nextIndex++;
+                ++prefetched;
+            }
+            prepare(shards[index]);
+            {
+                std::lock_guard lock(stateMutex);
+                ready.push_back(index);
+            }
+            stateChanged.notify_all();
+        }
+    };
+
+    auto convertFiles = [&](std::stop_token stop) {
+        for (;;) {
+            size_t index;
+            Clock::time_point convertStart;
+            {
+                std::unique_lock lock(stateMutex);
+                stateChanged.wait(lock, stop, [&] {
+                    return processingError || !ready.empty() || (nextIndex == shards.size() && prefetched == 0);
+                });
+                if (stop.stop_requested() || processingError || ready.empty()) return;
+                index = ready.front();
+                ready.pop_front();
+                --prefetched;
+                convertStart = Clock::now();
+            }
+            stateChanged.notify_all();
+            const auto &shard = shards[index];
+            const auto counts = processFile(shard, account, workers, globals, compression, log, start, convertStart);
+            std::filesystem::remove(shard.jsonl);
+            {
+                std::lock_guard lock(stateMutex);
+                total += counts;
+            }
+        }
+    };
+
+    auto recordError = [&] {
+        {
+            std::lock_guard lock(stateMutex);
+            if (!processingError) processingError = std::current_exception();
+        }
+        stateChanged.notify_all();
+    };
+    auto runStage = [&](auto stage) {
+        return [&, stage](std::stop_token stop) {
+            try {
+                stage(stop);
+            } catch (...) {
+                recordError();
+            }
+        };
+    };
+
+    std::vector<std::jthread> threads;
+    threads.reserve(prepareThreads + convertThreads);
+    try {
+        for (size_t i = 0; i < convertThreads; ++i)
+            threads.emplace_back(runStage(convertFiles));
+        for (size_t i = 0; i < prepareThreads; ++i)
+            threads.emplace_back(runStage(prepareFiles));
+    } catch (...) {
+        recordError();
+    }
+    for (auto &thread : threads) thread.join();
+    if (processingError) std::rethrow_exception(processingError);
     // All producers have joined. Flush the shared tails once for the entire run.
     auto flushing = Clock::now();
-    size_t fullBatches = sink.batches;
+    size_t fullBatches = 0;
     for (size_t id = 0; id < globals.size(); ++id) {
         auto &global = globals[id];
+        fullBatches += global.batches;
         if (global.open.rows)
-            compressAndUpload(std::move(global.open), id, ++global.batches, sink);
+            compression.submit({id, ++global.batches, global.open.rows, std::move(global.open.bytes)});
     }
-    if (total.rows != sink.rows + total.failed) throw std::logic_error("Partition row count mismatch");
+    const size_t rawQueuePeak = compression.finish();
+    const double compressionTail = std::chrono::duration<double>(stats.lastBatch - log.lastMerge).count();
+    std::cout << "raw_queue_peak_bytes=" << rawQueuePeak
+        << " last_merge_to_last_compress_s=" << std::max(0.0, compressionTail) << '\n';
+    if (total.rows != stats.rows + total.failed) throw std::logic_error("Partition row count mismatch");
     std::cout << "final_flush_s=" << elapsed(flushing) << " rows=" << total.rows
-        << " converted=" << sink.rows << " failed=" << total.failed
-        << " empty_or_missing_id=" << total.missingId << " raw_bytes=" << sink.raw
-        << " zstd_bytes=" << sink.compressed << " batches=" << sink.batches
+        << " converted=" << stats.rows << " failed=" << total.failed
+        << " empty_or_missing_id=" << total.missingId << " raw_bytes=" << stats.raw
+        << " zstd_bytes=" << stats.compressed << " batches=" << stats.batches
         << " batches_before_final_flush=" << fullBatches << '\n';
 }

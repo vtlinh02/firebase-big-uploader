@@ -13,10 +13,9 @@ inline double elapsed(Clock::time_point start) {
 
 struct Shard {
     std::string source;
-    std::filesystem::path archive, jsonl;
+    std::filesystem::path jsonl;
 };
 
-void processShards(const std::vector<Shard> &shards, int account, unsigned workers,
-                   const std::function<void(const Shard &)> &download,
-                   const std::function<void(const Shard &)> &decompress);
+void processShards(const std::vector<Shard> &shards, int account, unsigned workers, Clock::time_point start,
+                   const std::function<void(const Shard &)> &prepare);
 void reportMemory(const char *stage);
