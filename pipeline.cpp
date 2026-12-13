@@ -26,8 +26,8 @@
 
 namespace {
 constexpr size_t BlockBytes = 1024 * 1024;
-constexpr size_t LocalMergeInputBytes = 16 * BlockBytes;
-constexpr size_t BatchBytes = 210 * 1024 * 1024;
+constexpr size_t LocalMergeInputBytes = 32 * BlockBytes;
+constexpr size_t BatchBytes = 500 * 1024 * 1024;
 
 constexpr size_t CompressionQueueBatches = 16;
 

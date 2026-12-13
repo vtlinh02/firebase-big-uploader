@@ -12,6 +12,8 @@ from pathlib import Path
 
 APP = Path(__file__).resolve().parent / "build" / "firebase-big-uploader"
 MIB = 1024 * 1024
+LOCAL_MERGE_BYTES = 32 * MIB
+BATCH_BYTES = 500 * MIB
 
 
 def event(user, name="start"):
@@ -73,9 +75,9 @@ with tempfile.TemporaryDirectory() as directory:
     run([a, alias], success=False)
     extra = Path(directory) / "extra.gz"
 
-    # Input whitespace distinguishes the 16 MiB merge schedule from 8 MiB.
+    # Input whitespace makes the batch boundaries distinguish 32 MiB merges from 16 MiB merges.
     row = (event("abc", "x" * MIB) + " " * (MIB // 10) + "\n").encode()
-    rows_per_shard = 120
+    rows_per_shard = 272
     total_rows = 2 * rows_per_shard
     for archive, count in ((a, rows_per_shard), (b, rows_per_shard), (extra, total_rows)):
         with gzip.open(archive, "wb", compresslevel=1) as output:
@@ -85,9 +87,9 @@ with tempfile.TemporaryDirectory() as directory:
     size, remainder = divmod(one[3], rows_per_shard)
     assert one[:3] == (31, 1, rows_per_shard) and remainder == 0
 
-    merge_rows = [offset // len(row) for offset in range(16 * MIB, total_rows * len(row), 16 * MIB)]
-    sealed_rows = next(count for count in merge_rows if count * size >= 210 * MIB)
-    assert sealed_rows * size > 210 * MIB
+    merge_rows = [offset // len(row) for offset in range(LOCAL_MERGE_BYTES, total_rows * len(row), LOCAL_MERGE_BYTES)]
+    sealed_rows = next(count for count in merge_rows if count * size >= BATCH_BYTES)
+    assert sealed_rows * size > BATCH_BYTES
     remaining = total_rows - sealed_rows
     assert batches(run([extra], [extra])) == [
         (31, 1, sealed_rows, sealed_rows * size), (31, 2, remaining, remaining * size)]
@@ -97,7 +99,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert "batches_before_final_flush=1" in both
     first, tail = batches(both)
     assert first[:2] == (31, 1) and tail[:2] == (31, 2)
-    assert tail[3] < 210 * MIB <= first[3]
+    assert tail[3] < BATCH_BYTES <= first[3]
     assert first[2] + tail[2] == total_rows
     assert first[3] + tail[3] == total_rows * size
 
@@ -110,7 +112,7 @@ with tempfile.TemporaryDirectory() as directory:
     # Enough decoded rows to seal a batch while the GCS pipe is still open.
     large_payload = work / "large.gz"
     large_row = (event("abc", "x" * MIB) + "\n").encode()
-    large_rows = 280
+    large_rows = 560
     with gzip.open(large_payload, "wb", compresslevel=1) as output:
         for _ in range(large_rows):
             output.write(large_row)
@@ -316,7 +318,7 @@ if scenario == "slots":
         assert f"rows={rows} converted={rows} failed=0" in log
         assert "batches_before_final_flush=1" in log
         peak = re.search(r"raw_queue_peak_bytes=(\d+)", log)
-        assert int(peak[1]) >= 210 * MIB
+        assert int(peak[1]) >= BATCH_BYTES
         peak_batches = re.search(r"raw_queue_peak_batches=(\d+)", log)
         assert 1 <= int(peak_batches[1]) <= 16
         stages = {}
@@ -332,4 +334,4 @@ if scenario == "slots":
         intervals = [(s["stream_start_offset_s"], s["merge_done_offset_s"]) for s in stages.values()]
         assert max(sum(begin <= t < finish for begin, finish in intervals) for t, _ in intervals) == stream_slots
 
-print("Passed paginated listing, 20 concurrent streams, range recovery, failure logs and whole 210 MiB batches.")
+print("Passed paginated listing, 20 concurrent streams, range recovery, failure logs, 32 MiB merges and whole 500 MiB batches.")
