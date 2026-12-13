@@ -67,24 +67,33 @@ with tempfile.TemporaryDirectory() as directory:
     extra.write_bytes(gzip.compress(b""))
     run([*shards, extra], None, success=False)
 
-    # Each shard alone fits. Together they must seal one batch during merge
-    # and leave the rest in the same partition until final flush.
+    # The newline of some events lands after a 10 MiB input boundary.
     row = (event("abc", "x" * MIB) + "\n").encode()
     rows_per_shard = 60
-    for archive in (a, b):
+    total_rows = 2 * rows_per_shard
+    for archive, count in ((a, rows_per_shard), (b, rows_per_shard), (extra, total_rows)):
         with gzip.open(archive, "wb", compresslevel=1) as output:
-            for _ in range(rows_per_shard):
+            for _ in range(count):
                 output.write(row)
     one, = batches(run([a], 1, [a]))
     size, remainder = divmod(one[3], rows_per_shard)
     assert one[:3] == (11, 1, rows_per_shard) and remainder == 0
-    capacity = 100 * MIB // size
-    assert rows_per_shard < capacity < 2 * rows_per_shard
+
+    merge_rows = [offset // len(row) for offset in range(10 * MIB, total_rows * len(row), 10 * MIB)]
+    sealed_rows = next(count for count in merge_rows if count * size >= 100 * MIB)
+    assert sealed_rows * size > 100 * MIB
+    remaining = total_rows - sealed_rows
+    assert batches(run([extra], 1, [extra])) == [
+        (11, 1, sealed_rows, sealed_rows * size), (11, 2, remaining, remaining * size)]
+
+    # Multiple workers and shards share the same global partition.
     both = run([a, b], 3, [a, b])
     assert "batches_before_final_flush=1" in both
-    remaining = 2 * rows_per_shard - capacity
-    assert batches(both) == [(11, 1, capacity, capacity * size),
-                             (11, 2, remaining, remaining * size)]
+    first, tail = batches(both)
+    assert first[:2] == (11, 1) and tail[:2] == (11, 2)
+    assert tail[3] < 100 * MIB <= first[3]
+    assert first[2] + tail[2] == total_rows
+    assert first[3] + tail[3] == total_rows * size
 
 # A download or gunzip failure must prevent the next group from starting.
 with tempfile.TemporaryDirectory() as directory:
@@ -123,4 +132,4 @@ Path(destination).write_bytes(gzip.compress(b""))
         assert failed.returncode != 0 and (case / "gate-tested").exists(), failed.stderr
         assert sorted(f.stem for f in case.glob("*.started")) == names[:4]
 
-print("Passed shard completion, error handling, shared partitions and 100 MiB batch splitting.")
+print("Passed shard completion, error handling, 10 MiB input merges and whole-batch compression.")

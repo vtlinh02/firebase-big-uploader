@@ -26,7 +26,7 @@
 namespace {
 constexpr size_t PartitionCount = 40;
 constexpr size_t BlockBytes = 1024 * 1024;
-constexpr size_t LocalMergeBytes = 10 * 1024 * 1024;
+constexpr size_t LocalMergeInputBytes = 10 * BlockBytes;
 constexpr size_t BatchBytes = 100 * 1024 * 1024;
 
 struct Mapping {
@@ -56,16 +56,12 @@ size_t partitionId(std::string_view id) {
     return hash % PartitionCount;
 }
 
-struct Partition {
+struct Batch {
     std::string bytes;
-    std::vector<size_t> ends; // Preserve event boundaries even if an event contains an embedded newline.
-    void append(const std::string &row) {
-        bytes.append(row);
-        ends.push_back(bytes.size());
-    }
+    size_t rows = 0;
 };
 struct Worker {
-    std::array<Partition, PartitionCount> local;
+    std::array<Batch, PartitionCount> local;
     size_t rows = 0, failed = 0, missingId = 0;
 };
 
@@ -88,7 +84,7 @@ void scanNewlines(const char *data, size_t start, size_t end, Fn onNewline) {
 template<class Merge>
 Worker convert(const char *data, size_t start, size_t end, int account, Merge merge) {
     Worker result;
-    size_t pendingBytes = 0;
+    const size_t rangeStart = start;
     eventcore::FirebaseReformat formatter;
     simdjson::ondemand::parser parser;
     std::vector<int8_t> scratch;
@@ -106,7 +102,6 @@ Worker convert(const char *data, size_t start, size_t end, int account, Merge me
         rowStart = rowEnd + 1;
         ++result.rows;
         if (!ok) { ++result.failed; return; }
-        if (row.size() > BatchBytes) throw std::runtime_error("Formatted event exceeds batch size limit");
         result.missingId += id.empty();
         formatted.emplace_back(partitionId(id), std::move(row));
     };
@@ -126,13 +121,13 @@ Worker convert(const char *data, size_t start, size_t end, int account, Merge me
         scanNewlines(data, start, blockEnd, convertRow);
         if (blockEnd == end && rowStart < end) convertRow(end);
         for (const auto &[partition, row] : formatted) {
-            result.local[partition].append(row);
-            pendingBytes += row.size();
+            auto &local = result.local[partition];
+            local.bytes.append(row);
+            ++local.rows;
         }
         formatted.clear();
-        if (pendingBytes >= LocalMergeBytes || blockEnd == end) {
+        if (blockEnd == end || (blockEnd - rangeStart) % LocalMergeInputBytes == 0) {
             merge(result.local);
-            pendingBytes = 0;
         }
         // Keep the current block until the next one finishes. A row spanning
         // more than two blocks still needs its input back to rowStart.
@@ -148,11 +143,6 @@ Worker convert(const char *data, size_t start, size_t end, int account, Merge me
     }
     return result;
 }
-
-struct Batch {
-    std::string bytes;
-    size_t rows = 0;
-};
 
 struct GlobalPartition {
     std::mutex mutex;
@@ -185,42 +175,27 @@ void compressAndUpload(Batch batch, size_t id, size_t sequence, UploadSink &sink
     sink.uploadToS3(id, sequence, batch.rows, batch.bytes.size(), {dest.get(), size});
 }
 
-double mergeLocal(Partition &local, GlobalPartition &global, size_t id, UploadSink &sink) {
-    double compressionSeconds = 0;
-    size_t first = 0, offset = 0;
-    while (first < local.ends.size()) {
-        Batch sealed;
-        size_t sequence;
-        {
-            std::lock_guard lock(global.mutex);
-            auto &open = global.open;
-            if (first == 0 && open.rows == 0 && local.bytes.size() <= BatchBytes) {
-                open.bytes.swap(local.bytes);
-                open.rows = local.ends.size();
-                first = local.ends.size();
-            } else {
-                // Copy one contiguous span ending at the last whole event that fits.
-                size_t limit = offset + (BatchBytes - open.bytes.size());
-                auto last = std::upper_bound(local.ends.begin() + first, local.ends.end(), limit);
-                size_t next = static_cast<size_t>(last - local.ends.begin());
-                if (first < next) {
-                    size_t end = local.ends[next - 1];
-                    open.bytes.append(local.bytes.data() + offset, end - offset);
-                    open.rows += next - first;
-                    offset = end;
-                    first = next;
-                }
-            }
-            if (first == local.ends.size() && open.bytes.size() < BatchBytes) break;
-            sealed = std::exchange(open, Batch{});
-            sequence = ++global.batches;
+double mergeLocal(Batch &local, GlobalPartition &global, size_t id, UploadSink &sink) {
+    if (local.rows == 0) return 0;
+    Batch sealed;
+    size_t sequence;
+    {
+        auto incoming = std::exchange(local, Batch{});
+        std::lock_guard lock(global.mutex);
+        auto &open = global.open;
+        if (open.rows == 0) {
+            open = std::move(incoming);
+        } else {
+            open.bytes.append(incoming.bytes);
+            open.rows += incoming.rows;
         }
-        auto compressStart = Clock::now();
-        compressAndUpload(std::move(sealed), id, sequence, sink);
-        compressionSeconds += elapsed(compressStart);
+        if (open.bytes.size() < BatchBytes) return 0;
+        sealed = std::exchange(open, Batch{});
+        sequence = ++global.batches;
     }
-    local = {};
-    return compressionSeconds;
+    const auto compressStart = Clock::now();
+    compressAndUpload(std::move(sealed), id, sequence, sink);
+    return elapsed(compressStart);
 }
 
 struct MergedLog {
