@@ -315,24 +315,24 @@ void processShards(const std::vector<Shard> &shards, int account, unsigned worke
     MergedLog log;
     std::vector<std::future<Counts>> files;
     constexpr size_t groupSize = 4;
-    std::vector<std::future<void>> groupReady;
+    std::vector<std::future<void>> downloads;
     for (const auto &shard : shards) {
-        std::promise<void> jsonlReady;
-        groupReady.push_back(jsonlReady.get_future());
-        files.push_back(std::async(std::launch::async, [&, jsonlReady = std::move(jsonlReady)]() mutable {
+        std::promise<void> downloaded;
+        downloads.push_back(downloaded.get_future());
+        files.push_back(std::async(std::launch::async, [&, downloaded = std::move(downloaded)]() mutable {
             try {
                 download(shard);
-                decompress(shard);
             } catch (...) {
-                jsonlReady.set_exception(std::current_exception());
+                downloaded.set_exception(std::current_exception());
                 throw;
             }
-            jsonlReady.set_value();
+            downloaded.set_value();
+            decompress(shard);
             return processFile(shard, account, workers, globals, sink, log);
         }));
-        if (groupReady.size() == groupSize) {
-            for (auto &ready : groupReady) ready.get();
-            groupReady.clear();
+        if (downloads.size() == groupSize) {
+            for (auto &completed : downloads) completed.get();
+            downloads.clear();
         }
     }
     Counts total;

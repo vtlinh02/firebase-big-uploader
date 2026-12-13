@@ -51,13 +51,11 @@ with tempfile.TemporaryDirectory() as directory:
         shards.append(shard)
     default_run = run(shards, None, shards)
     assert len(re.findall(r" workers=1$", default_run, re.M)) == 12
-    starts = {source: float(start) for source, start in re.findall(
-        r"^download_source=(\S+) start_offset_s=(\S+)", default_run, re.M)}
-    jsonl_ready = {source: float(ready) for source, ready in re.findall(
-        r"^source=(\S+) .* jsonl_ready_offset_s=(\S+)", default_run, re.M)}
+    downloads = {source: (float(start), float(ready)) for source, start, ready in re.findall(
+        r"^download_source=(\S+) start_offset_s=(\S+) ready_offset_s=(\S+)", default_run, re.M)}
     for i in (4, 8):
-        assert min(starts[str(s)] for s in shards[i:i+4]) >= max(
-            jsonl_ready[str(s)] for s in shards[i-4:i])
+        assert min(downloads[str(s)][0] for s in shards[i:i+4]) >= max(
+            downloads[str(s)][1] for s in shards[i-4:i])
     assert batches(reference) == batches(default_run)
     assert "batches=0" in run([b], 14, [b])
     b.write_bytes(gzip.compress(event("abc").encode())[:-3])
@@ -95,7 +93,7 @@ with tempfile.TemporaryDirectory() as directory:
     assert first[2] + tail[2] == total_rows
     assert first[3] + tail[3] == total_rows * size
 
-# A download or gunzip failure must prevent the next group from starting.
+# A download failure blocks the next group. Gunzip can overlap its downloads.
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     fake = work / "gcloud"
@@ -105,7 +103,7 @@ from pathlib import Path
 uri, destination = sys.argv[-2:]
 name = Path(uri).name
 Path(name + ".started").touch()
-if name == "events_000000000005.gz":
+if name == "events_000000000005.gz" and Path.cwd().name == "download":
     # Shard 002 must be able to finish processing while download 005 is pending.
     first = "events_000000000002.gz"
     for _ in range(500):
@@ -115,13 +113,25 @@ if name == "events_000000000005.gz":
     else:
         sys.exit(2)
     Path("gate-tested").touch()
-    if Path.cwd().name == "download":
-        sys.exit(1)
-    Path(destination).write_bytes(b"invalid gzip")
-    sys.exit(0)
+    sys.exit(1)
 Path(destination).write_bytes(gzip.compress(b""))
 """)
     fake.chmod(0o700)
+    fake_gzip = work / "gzip"
+    fake_gzip.write_text("""#!/usr/bin/env python3
+import gzip, sys, time
+from pathlib import Path
+archive = Path(sys.argv[-1])
+if archive.name == "events_000000000005.gz" and Path.cwd().name == "gunzip":
+    for _ in range(500):
+        if Path("events_000000000006.gz.started").exists():
+            Path("gate-tested").touch()
+            sys.exit(1)
+        time.sleep(0.01)
+    sys.exit(2)
+sys.stdout.buffer.write(gzip.decompress(archive.read_bytes()))
+""")
+    fake_gzip.chmod(0o700)
     names = [f"events_{i:012d}.gz" for i in range(2, 8)]
     env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", COLONY_GCP_CREDENTIAL=str(fake))
     for stage in ("download", "gunzip"):
@@ -130,6 +140,7 @@ Path(destination).write_bytes(gzip.compress(b""))
         failed = subprocess.run([APP, "colony", "2026-12-08", *names], cwd=case, env=env,
                                 capture_output=True, text=True, timeout=15)
         assert failed.returncode != 0 and (case / "gate-tested").exists(), failed.stderr
-        assert sorted(f.stem for f in case.glob("*.started")) == names[:4]
+        expected = names[:4] if stage == "download" else names
+        assert sorted(f.stem for f in case.glob("*.started")) == expected
 
 print("Passed shard completion, error handling, 10 MiB input merges and whole-batch compression.")
