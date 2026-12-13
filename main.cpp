@@ -21,8 +21,9 @@
 
 namespace fs = std::filesystem;
 
-// Each child writes JSONL directly to its shard worker's pipe.
-void streamCommand(std::string_view operation, std::vector<std::string> args, const StreamReader &consume) {
+// The downloader writes compressed bytes to its shard worker's pipe.
+void streamGcs(const std::string &source, const StreamReader &consume) {
+    std::vector<std::string> args{"gcloud", "storage", "cp", "--quiet", "--do-not-decompress", source, "-"};
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
@@ -61,11 +62,23 @@ void streamCommand(std::string_view operation, std::vector<std::string> args, co
     }
     if (readError) std::rethrow_exception(readError);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        throw std::runtime_error(std::string(operation) + " failed");
-    std::osyncstream(std::cout) << "child=" << operation << " peak_rss_kib=" << usage.ru_maxrss << '\n';
+        throw std::runtime_error("gcloud download failed: " + source);
+    std::osyncstream(std::cout) << "child=gcloud peak_rss_kib=" << usage.ru_maxrss << '\n';
 }
 
-// RUSAGE_CHILDREN includes the completed download and gzip subprocesses.
+void streamLocal(const std::string &source, const StreamReader &consume) {
+    int fd = open(source.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "open gzip archive");
+    try {
+        consume(fd);
+    } catch (...) {
+        close(fd);
+        throw;
+    }
+    close(fd);
+}
+
+// RUSAGE_CHILDREN includes the completed download subprocesses.
 double cpuSeconds(int who) {
     rusage usage{};
     if (getrusage(who, &usage) != 0)
@@ -126,11 +139,9 @@ int main(int argc, char **argv) try {
 
     processShards(shards, game->account, start, [&](const std::string &source, const StreamReader &consume) {
         if (local) {
-            streamCommand("gzip", {"gzip", "-dc", "--", source}, consume);
+            streamLocal(source, consume);
         } else {
-            streamCommand("gcs_stream", {"bash", "-o", "pipefail", "-c",
-                                         "gcloud storage cp --quiet --do-not-decompress \"$1\" - | gzip -dc",
-                                         "gcs-stream", source}, consume);
+            streamGcs(source, consume);
         }
     });
     reportMemory("end");

@@ -46,6 +46,11 @@ with tempfile.TemporaryDirectory() as directory:
     assert len(compressed) == 3 and all(int(size) > 0 for size in compressed)
     assert {part: rows for part, _, rows, _ in batches(reference)} == {0: 2, 31: 3, 46: 1}
 
+    data = "\n".join(records).encode()
+    # A row spans two independently checksummed gzip members.
+    a.write_bytes(gzip.compress(data[:15]) + gzip.compress(data[15:]) + bytes(32))
+    assert batches(reference) == batches(run([a], [a]))
+
     b.write_bytes(gzip.compress(b""))
     shards = [a, b]
     for i in range(2, 16):
@@ -58,6 +63,10 @@ with tempfile.TemporaryDirectory() as directory:
     assert "batches=0" in run([b], [b])
     b.write_bytes(gzip.compress(event("abc").encode())[:-3])
     run([a, b], success=False)
+    data = bytearray(gzip.compress(event("abc").encode()))
+    data[-8] ^= 1
+    b.write_bytes(data)
+    run([b], [], success=False)
     run([a, b, b], success=False)
     alias = Path(directory) / "alias.gz"
     os.link(a, alias)
@@ -95,7 +104,7 @@ with tempfile.TemporaryDirectory() as directory:
 with tempfile.TemporaryDirectory() as directory:
     work = Path(directory)
     payload = work / "payload.gz"
-    # Keep the gzip member larger than gzip's read buffer while the writer stays open.
+    # Keep the gzip member larger than the compressed read buffer.
     name = "".join(random.Random(0).choices(string.ascii_letters, k=2 * MIB))
     payload.write_bytes(gzip.compress((event("abc", name) + "\n").encode()))
     # Enough decoded rows to seal a batch while the GCS pipe is still open.
@@ -131,16 +140,16 @@ if scenario == "slots":
     sys.exit(2)
 """)
     fake.chmod(0o700)
-    stream_slots = 16
+    stream_slots = 20
     names = [f"events_{i:012d}.gz" for i in range(2, stream_slots + 4)]
     env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", COLONY_GCP_CREDENTIAL=str(fake),
                TEST_GZIP_PAYLOAD=str(payload), LARGE_GZIP_PAYLOAD=str(large_payload), TMPDIR=str(work))
-    for stage in ("download", "gunzip"):
+    for stage, error in (("download", "gcloud download failed"), ("gunzip", "Truncated gzip stream")):
         case = work / stage
         case.mkdir()
         failed = subprocess.run([APP, "colony", "2026-12-08", names[0]], cwd=case, env=env,
                                 capture_output=True, text=True, timeout=15)
-        assert failed.returncode != 0 and "gcs_stream failed" in failed.stderr, failed.stderr
+        assert failed.returncode != 0 and error in failed.stderr, failed.stderr
         assert not next(case.glob("merged-*.txt")).read_text()
         assert "total_s=" not in failed.stdout
         assert not list(work.rglob("*.jsonl"))
@@ -187,6 +196,8 @@ if scenario == "slots":
         assert "batches_before_final_flush=1" in log
         peak = re.search(r"raw_queue_peak_bytes=(\d+)", log)
         assert int(peak[1]) >= 210 * MIB
+        peak_batches = re.search(r"raw_queue_peak_batches=(\d+)", log)
+        assert 1 <= int(peak_batches[1]) <= 16
         stages = {}
         for line in log.splitlines():
             if line.startswith(("source=", "merged_source=")):
@@ -200,4 +211,4 @@ if scenario == "slots":
         intervals = [(s["stream_start_offset_s"], s["merge_done_offset_s"]) for s in stages.values()]
         assert max(sum(begin <= t < finish for begin, finish in intervals) for t, _ in intervals) == stream_slots
 
-print("Passed 16 concurrent streams, conversion before EOF, stream failures, 16 MiB merges and whole 210 MiB batches.")
+print("Passed 20 concurrent streams, conversion before EOF, stream failures, 16 MiB merges and whole 210 MiB batches.")

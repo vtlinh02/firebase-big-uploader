@@ -1,5 +1,6 @@
 #include "pipeline.h"
 #include "FirebaseReformat.h"
+#include <zlib.h>
 #include <zstd.h>
 #include <algorithm>
 #include <array>
@@ -28,7 +29,75 @@ constexpr size_t BlockBytes = 1024 * 1024;
 constexpr size_t LocalMergeInputBytes = 16 * BlockBytes;
 constexpr size_t BatchBytes = 210 * 1024 * 1024;
 
-constexpr size_t CompressionQueueBytes = 1024 * BlockBytes;
+constexpr size_t CompressionQueueBatches = 16;
+
+class GzipInput {
+    int fd;
+    z_stream decoder{};
+    std::array<Bytef, 64 * 1024> compressed;
+    bool inputEnded = false;
+    bool memberEnded = false;
+    bool padding = false;
+
+    void refill() {
+        const auto start = Clock::now();
+        ssize_t count;
+        do {
+            count = ::read(fd, compressed.data(), compressed.size());
+        } while (count < 0 && errno == EINTR);
+        if (count < 0) throw std::system_error(errno, std::generic_category(), "read gzip");
+        readSeconds += elapsed(start);
+        inputEnded = count == 0;
+        decoder.next_in = compressed.data();
+        decoder.avail_in = static_cast<uInt>(count);
+    }
+
+public:
+    double readSeconds = 0;
+    double inflateSeconds = 0;
+
+    explicit GzipInput(int fd) : fd(fd) {
+        // Add 16 to the window size to require the gzip header and trailer.
+        const int status = inflateInit2(&decoder, MAX_WBITS + 16);
+        if (status != Z_OK) throw std::runtime_error(std::string("gzip init: ") + zError(status));
+    }
+    ~GzipInput() { inflateEnd(&decoder); }
+    GzipInput(const GzipInput &) = delete;
+
+    size_t read(char *output, uInt capacity) {
+        decoder.next_out = reinterpret_cast<Bytef *>(output);
+        decoder.avail_out = capacity;
+        for (;;) {
+            if (decoder.avail_in == 0 && !inputEnded) refill();
+            if (memberEnded) {
+                // gzip accepts zero padding at EOF and concatenated members.
+                while (decoder.avail_in && *decoder.next_in == 0) {
+                    padding = true;
+                    ++decoder.next_in;
+                    --decoder.avail_in;
+                }
+                if (decoder.avail_in == 0) {
+                    if (inputEnded) return 0;
+                    continue;
+                }
+                if (padding) throw std::runtime_error("Trailing data after gzip padding");
+                if (inflateReset(&decoder) != Z_OK) throw std::runtime_error("Cannot reset gzip decoder");
+                memberEnded = false;
+            }
+            const auto start = Clock::now();
+            const int status = inflate(&decoder, Z_NO_FLUSH);
+            inflateSeconds += elapsed(start);
+            if (status == Z_STREAM_END) {
+                memberEnded = true;
+            } else if (status == Z_BUF_ERROR && inputEnded) {
+                throw std::runtime_error("Truncated gzip stream");
+            } else if (status != Z_OK && !(status == Z_BUF_ERROR && decoder.avail_in == 0)) {
+                throw std::runtime_error(std::string("gzip decode: ") + (decoder.msg ? decoder.msg : zError(status)));
+            }
+            if (decoder.avail_out < capacity) return capacity - decoder.avail_out;
+        }
+    }
+};
 
 size_t partitionId(std::string_view id) {
     if (id.empty()) return 0;
@@ -71,6 +140,11 @@ struct BatchJob {
     std::string bytes;
 };
 
+struct QueueStats {
+    size_t peakBytes = 0, peakJobs = 0, waits = 0;
+    double waitSeconds = 0;
+};
+
 template<class Job>
 class ThreadPool {
     struct PendingJob {
@@ -80,9 +154,10 @@ class ThreadPool {
     std::mutex mutex;
     std::condition_variable_any ready;
     std::condition_variable space;
-    const size_t queueLimit;
+    const size_t maxPendingJobs;
     std::deque<PendingJob> pending;
-    size_t queuedBytes = 0, peakBytes = 0;
+    size_t queuedBytes = 0;
+    QueueStats stats;
     bool closed = false;
     std::exception_ptr error;
     std::function<void(Job)> handle;
@@ -118,8 +193,8 @@ class ThreadPool {
 
 public:
     ThreadPool(size_t count, std::function<void(Job)> callback,
-               size_t maxQueuedBytes = std::numeric_limits<size_t>::max())
-        : queueLimit(maxQueuedBytes), handle(std::move(callback)) {
+               size_t maxPending = std::numeric_limits<size_t>::max())
+        : maxPendingJobs(maxPending), handle(std::move(callback)) {
         threads.reserve(count);
         for (size_t i = 0; i < count; ++i)
             threads.emplace_back([this](std::stop_token stop) { run(stop); });
@@ -127,20 +202,31 @@ public:
 
     void submit(Job job, size_t bytes = 0) {
         {
-            const size_t maxBefore = queueLimit - std::min(bytes, queueLimit);
             std::unique_lock lock(mutex);
-            space.wait(lock, [&] { return closed || error || queuedBytes <= maxBefore; });
+            auto canSubmit = [&] { return closed || error || pending.size() < maxPendingJobs; };
+            if (!canSubmit()) {
+                const auto start = Clock::now();
+                space.wait(lock, canSubmit);
+                ++stats.waits;
+                stats.waitSeconds += elapsed(start);
+            }
             if (error) std::rethrow_exception(error);
             if (closed) throw std::logic_error("Submit to a closed pool");
             pending.push_back({std::move(job), bytes});
             queuedBytes += bytes;
-            peakBytes = std::max(peakBytes, queuedBytes);
+            stats.peakBytes = std::max(stats.peakBytes, queuedBytes);
+            stats.peakJobs = std::max(stats.peakJobs, pending.size());
         }
         ready.notify_one();
     }
 
+    QueueStats queueStats() {
+        std::lock_guard lock(mutex);
+        return stats;
+    }
+
     // Called after every producer of this queue has finished.
-    size_t finish() {
+    void finish() {
         {
             std::lock_guard lock(mutex);
             closed = true;
@@ -149,7 +235,6 @@ public:
         space.notify_all();
         for (auto &thread : threads) thread.join();
         if (error) std::rethrow_exception(error);
-        return peakBytes;
     }
 };
 
@@ -257,7 +342,7 @@ Counts processStream(const std::string &source, int account, GlobalPartitions &g
     std::string id, partial;
     auto input = std::make_unique_for_overwrite<char[]>(BlockBytes);
     size_t scanned = 0, inputBytes = 0;
-    double readSeconds = 0, mergeSeconds = 0, convertSeconds = 0;
+    double readSeconds = 0, inflateSeconds = 0, mergeSeconds = 0, convertSeconds = 0;
 
     auto convertRow = [&](std::string_view line) {
         if (total.rows == 0) firstRow = Clock::now();
@@ -279,20 +364,13 @@ Counts processStream(const std::string &source, int account, GlobalPartitions &g
     };
 
     stream(source, [&](int fd) {
+        GzipInput gzip(fd);
         for (;;) {
-            const auto readStart = Clock::now();
-            ssize_t size;
-            do {
-                size = read(fd, input.get(), std::min(BlockBytes, LocalMergeInputBytes - scanned));
-            } while (size < 0 && errno == EINTR);
-            const int readError = errno;
-            readSeconds += elapsed(readStart);
-            if (size < 0) throw std::system_error(readError, std::generic_category(), "read JSONL");
-            if (size == 0) break;
+            const size_t bytes = gzip.read(input.get(), std::min(BlockBytes, LocalMergeInputBytes - scanned));
+            if (bytes == 0) break;
 
             const auto converting = Clock::now();
             size_t rowStart = 0;
-            const size_t bytes = static_cast<size_t>(size);
             scanNewlines(input.get(), 0, bytes, [&](size_t rowEnd) {
                 std::string_view line(input.get() + rowStart, rowEnd - rowStart);
                 if (partial.empty()) {
@@ -313,9 +391,11 @@ Counts processStream(const std::string &source, int account, GlobalPartitions &g
                 scanned = 0;
             }
         }
+        readSeconds = gzip.readSeconds;
+        inflateSeconds = gzip.inflateSeconds;
         eof = Clock::now();
     });
-    // The downloader and gzip both succeeded. Handle an unterminated final line.
+    // Both the complete gzip stream and its source have been validated.
     if (!partial.empty()) {
         const auto converting = Clock::now();
         convertRow(partial);
@@ -329,7 +409,7 @@ Counts processStream(const std::string &source, int account, GlobalPartitions &g
         << " converted=" << total.rows - total.failed << " failed=" << total.failed
         << " input_bytes=" << inputBytes << " workers=1"
         << " worker_convert_s=" << convertSeconds << " worker_merge_s=" << mergeSeconds
-        << " stream_read_s=" << readSeconds
+        << " stream_read_s=" << readSeconds << " gzip_inflate_s=" << inflateSeconds
         << " stream_start_offset_s=" << std::chrono::duration<double>(started - runStart).count()
         << " first_row_offset_s=" << (total.rows ? std::chrono::duration<double>(firstRow - runStart).count() : -1.0)
         << " stream_eof_offset_s=" << std::chrono::duration<double>(eof - runStart).count()
@@ -357,12 +437,12 @@ void processShards(const std::vector<std::string> &shards, int account, Clock::t
     GlobalPartitions globals;
     CompressionStats stats{start};
     ThreadPool<BatchJob> compression(16, [&](BatchJob job) { compressBatch(std::move(job), stats); },
-                                     CompressionQueueBytes);
+                                     CompressionQueueBatches);
     MergedLog log;
     Counts total;
     std::mutex totalMutex;
 
-    constexpr size_t streamThreads = 16;
+    constexpr size_t streamThreads = 20;
     ThreadPool<const std::string *> workers(std::min(streamThreads, shards.size()), [&](const std::string *source) {
         const auto counts = processStream(*source, account, globals, compression, log, start, stream);
         std::lock_guard lock(totalMutex);
@@ -370,6 +450,7 @@ void processShards(const std::vector<std::string> &shards, int account, Clock::t
     });
     for (const auto &source : shards) workers.submit(&source);
     workers.finish();
+    const auto streamQueue = compression.queueStats();
     // All producers have joined. Flush the shared tails once for the entire run.
     auto flushing = Clock::now();
     size_t fullBatches = 0;
@@ -381,9 +462,16 @@ void processShards(const std::vector<std::string> &shards, int account, Clock::t
             compression.submit({id, ++global.batches, global.open.rows, std::move(global.open.bytes)}, bytes);
         }
     }
-    const size_t rawQueuePeak = compression.finish();
+    compression.finish();
+    const auto queue = compression.queueStats();
     const double compressionTail = std::chrono::duration<double>(stats.lastBatch - log.lastMerge).count();
-    std::cout << "raw_queue_peak_bytes=" << rawQueuePeak
+    std::cout << "raw_queue_peak_bytes=" << queue.peakBytes << " raw_queue_peak_batches=" << queue.peakJobs
+        << " stream_queue_peak_bytes=" << streamQueue.peakBytes
+        << " stream_queue_peak_batches=" << streamQueue.peakJobs
+        << " stream_queue_wait_count=" << streamQueue.waits
+        << " stream_queue_wait_s=" << streamQueue.waitSeconds
+        << " flush_queue_wait_count=" << queue.waits - streamQueue.waits
+        << " flush_queue_wait_s=" << queue.waitSeconds - streamQueue.waitSeconds
         << " last_merge_to_last_compress_s=" << std::max(0.0, compressionTail) << '\n';
     if (total.rows != stats.rows + total.failed) throw std::logic_error("Partition row count mismatch");
     std::cout << "final_flush_s=" << elapsed(flushing) << " rows=" << total.rows
