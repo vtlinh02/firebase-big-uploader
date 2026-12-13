@@ -1,5 +1,8 @@
 /build/
 /credentials/
 /.env
+/.venv/
+__pycache__/
 /merged-*.txt
 /failed-*.jsonl
+/tracking-pending-*.jsonl

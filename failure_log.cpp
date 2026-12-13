@@ -30,6 +30,14 @@ void FailureLog::record(std::string_view error, std::string_view source,
     quote(out, progress ? progress->stage : "run");
     out << ",\"error\":";
     quote(out, error);
+    if (!dataset.empty()) {
+        out << ",\"dataset\":";
+        quote(out, dataset);
+    }
+    if (!date.empty()) {
+        out << ",\"date\":";
+        quote(out, date);
+    }
     if (progress) {
         out << ",\"source\":";
         quote(out, source);

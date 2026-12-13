@@ -4,7 +4,7 @@ Chương trình C++20 cho Linux/EC2 liệt kê shard Firebase theo game và ngà
 
 ## Build và chạy
 
-Cần GCC với libstdc++ hỗ trợ `<experimental/simd>`, GNU Make, Zstandard, zlib và AWS CRT C++. Trên Ubuntu 24.04 có thể cài các gói hệ thống bằng `sudo apt install g++ make cmake git libssl-dev libzstd-dev zlib1g-dev curl`. Chế độ GCS cần `gcloud` và `curl` trong PATH.
+Cần GCC với libstdc++ hỗ trợ `<experimental/simd>`, GNU Make, Zstandard, zlib và AWS CRT C++. Trên Ubuntu 24.04 có thể cài các gói hệ thống bằng `sudo apt install g++ make cmake git libssl-dev libzstd-dev zlib1g-dev curl python3-venv`. Chế độ GCS cần `gcloud` và `curl` trong PATH. Chế độ upload cần `python3` có cài Boto3 để đọc và ghi DynamoDB.
 
 Build AWS CRT C++ với shared libraries. Bản đã kiểm thử là commit `69c9c4244fe9a4ae5a9280fefda1d149b67f27ca`. Từ thư mục `firebase-big-uploader`, chạy:
 
@@ -19,25 +19,44 @@ cmake --build /tmp/aws-crt-cpp/build -j4
 cmake --install /tmp/aws-crt-cpp/build
 make -j4 AWS_CRT_PREFIX="$HOME/.local/aws-crt"
 python3 test.py
+python3 test_tracking.py
 ```
 
 ```bash
-./build/firebase-big-uploader colony 2026-12-08
-./build/firebase-big-uploader colony 2026-12-08 --list
-./build/firebase-big-uploader colony 2026-12-08 --upload events_000000000002.gz
-./build/firebase-big-uploader colony 2026-12-08 events_{000000000002..000000000013}.gz
+python3 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt
 ```
 
-Lệnh chỉ có game và ngày đọc hết các trang GCS, rồi xử lý và upload toàn bộ file khớp `events_<12 chữ số>.gz`. `--list` in danh sách và kết thúc. `--upload` đọc hết danh sách rồi xử lý và upload những shard đã chỉ định. Khi truyền danh sách shard trực tiếp mà không có `--upload`, chương trình chỉ đo pipeline và giải phóng buffer nén.
+Mỗi dòng trong `games.h` cấu hình một game theo thứ tự `account`, `dataset`, `bucket` GCS, `creds_path`, `startDate`, `endDate`. Đặt service-account JSON trong `credentials/` và tính đường dẫn tương đối từ thư mục chạy. Comment các dòng game cần bỏ qua, sau đó build lại.
+
+Từ thư mục `firebase-big-uploader`, chạy lịch đã cấu hình bằng lệnh sau.
+
+```bash
+./build/firebase-big-uploader
+```
+
+Chương trình chạy theo thứ tự trong `games.h`, mỗi game lần lượt từ `startDate` đến hết `endDate` theo định dạng `YYYY-MM-DD`. Mỗi ngày liệt kê GCS, lọc tracking rồi xử lý các shard còn lại. Ngày không có shard hoặc đã được tracking đầy đủ sẽ được bỏ qua. Khi có dữ liệu mới, chương trình chờ S3 xác nhận và hoàn tất ghi tracking nếu bật trước khi sang ngày tiếp theo. Lỗi làm dừng lịch và log ghi rõ dataset cùng ngày đang xử lý.
+
+Để chạy lẻ, chọn game bằng dataset khai báo trong `games.h`.
+
+```bash
+./build/firebase-big-uploader com.abi.colony.flow 2026-12-08
+./build/firebase-big-uploader com.abi.colony.flow 2026-12-08 --list
+./build/firebase-big-uploader com.abi.colony.flow 2026-12-08 --upload events_000000000002.gz
+./build/firebase-big-uploader com.abi.colony.flow 2026-12-08 events_{000000000002..000000000013}.gz
+```
+
+Lệnh chỉ có game và ngày đọc hết các trang GCS rồi xử lý và upload các file `events_<12 chữ số>.gz` chưa có tracking. `--list` in danh sách GCS và kết thúc. `--upload` lọc tracking trên các shard đã chỉ định. Khi truyền danh sách shard trực tiếp mà không có `--upload`, chương trình chỉ đo pipeline và giải phóng buffer nén.
 
 Để upload, tạo `.env` từ `.env.example` trong thư mục chạy và điền `S3_BUCKET` bằng tên bucket. Giá trị `S3_BUCKET` do môi trường chạy cung cấp được ưu tiên nếu đã đặt.
 
 ```sh
-./build/firebase-big-uploader colony --local-gz /data/events_000000000002.gz /data/events_000000000004.gz
-./build/firebase-big-uploader colony --local-gz /data/events_000000000004.gz
+./build/firebase-big-uploader com.abi.colony.flow --local-gz /data/events_000000000002.gz /data/events_000000000004.gz
+./build/firebase-big-uploader com.abi.colony.flow --local-gz /data/events_000000000004.gz
 ```
 
-Cấu hình game trong `games.h`. Với Colony, đặt service-account JSON tại `credentials/colony.json` tính từ thư mục chạy, hoặc đặt biến `COLONY_GCP_CREDENTIAL` thành đường dẫn tuyệt đối. Service account cần quyền liệt kê và đọc object nguồn cho lượt chạy end-to-end. Chương trình lấy access token dùng chung từ `gcloud auth print-access-token`. Mỗi worker dùng `curl` gọi GCS JSON API để đọc byte nén qua pipe. Archive truyền qua `--local-gz` được giữ lại.
+Service account cần quyền liệt kê và đọc object nguồn. Chương trình lấy access token từ `gcloud auth print-access-token`. Mỗi worker dùng `curl` gọi GCS JSON API để đọc byte nén qua pipe. Archive truyền qua `--local-gz` được giữ lại.
 
 ## Xử lý
 
@@ -62,12 +81,12 @@ Khi có lỗi làm dừng lượt chạy, chương trình tạo `failed-XXXXXX.j
 `compressed_received_bytes` là offset để tải tiếp khi còn giữ phần byte nén đứng trước offset. `compressed_consumed_bytes` cho biết zlib đã đọc tới đâu khi phát hiện lỗi. Với lỗi CRC, byte bị hỏng có thể nằm trước vị trí đó. Để kiểm tra lại riêng một shard GCS, truyền tên shard trực tiếp cho chương trình. Ví dụ:
 
 ```bash
-./build/firebase-big-uploader colony 2026-12-08 events_000000000002.gz
+./build/firebase-big-uploader com.abi.colony.flow 2026-12-08 events_000000000002.gz
 ```
 
 Log phục vụ chẩn đoán thủ công. Khi tiến trình kết thúc, trạng thái zlib và các batch global còn trong RAM mất đi. Các shard đã merge có thể nằm chung batch S3. Vì vậy, đọc lại riêng shard lỗi có thể xác minh nguồn dữ liệu nhưng chưa hoàn tất prefix S3 của lượt cũ.
 
-Mốc thời gian tính từ đầu lượt chạy. Mỗi dòng `merged_source` ghi mốc mở pipeline (`stream_start_offset_s`), bắt đầu convert dòng đầu (`first_row_offset_s`, bằng -1 với shard rỗng), đọc đến EOF (`stream_eof_offset_s`) và merge xong (`merge_done_offset_s`).
+Mốc thời gian tính từ đầu lượt xử lý của từng ngày. Mỗi dòng `merged_source` ghi mốc mở pipeline (`stream_start_offset_s`), bắt đầu convert dòng đầu (`first_row_offset_s`, bằng -1 với shard rỗng), đọc đến EOF (`stream_eof_offset_s`) và merge xong (`merge_done_offset_s`).
 
 `stream_read_s`, `gzip_inflate_s`, `worker_convert_s` và `worker_merge_s` lần lượt đo thời gian đọc byte nén, giải nén, convert và merge. Thời gian merge gồm chờ mutex partition và chờ chỗ trong queue nén. `stream_eof_offset_s` là mốc giải nén và đọc hết nguồn byte nén.
 
@@ -88,4 +107,12 @@ s3://<bucket>/incoming/<account>/<project>/<date>/<partition-count>_<partition-i
 
 Với Colony, `account` là `10012` và `project` lấy từ dataset `com.abi.colony.flow`. Tên batch dùng số partition thật của pipeline, index bắt đầu từ 0, một số ngẫu nhiên dạng thập phân và Unix timestamp tính bằng mili giây lúc đặt tên batch.
 
-Log `s3_run` ghi prefix dữ liệu khi bắt đầu. Sau khi S3 xác nhận mọi batch, uploader ghi `s3_uploaded_batches` và `s3_uploaded_bytes` rồi trả mã thoát 0. Các lượt chạy cùng ngày dùng chung prefix `incoming`, nên một lượt lỗi có thể để lại object dữ liệu trong prefix đó.
+Log `s3_run` ghi prefix dữ liệu khi bắt đầu. Sau khi S3 xác nhận mọi batch, uploader ghi `s3_uploaded_batches` và `s3_uploaded_bytes`. Các lượt chạy cùng ngày dùng chung prefix `incoming`, nên một lượt lỗi có thể để lại object dữ liệu trong prefix đó.
+
+## Tracking DynamoDB
+
+Uploader đọc bảng `FirebaseImportTracking` ở `eu-west-1` trước khi bắt đầu upload. Query dùng khóa `folder` dạng `<gcs-bucket>/<date>/<dataset>/` và đọc hết các trang. File khớp `fileName` được bỏ qua. Log `tracking_skipped` và `tracking_to_process` ghi số shard đã lọc và số shard còn lại.
+
+Chế độ mặc định `FIREBASE_TRACKING=read` dùng cho bucket test và chỉ cần quyền `dynamodb:Query`. Với lượt import thật, đặt `FIREBASE_TRACKING=write` trong `.env` hoặc môi trường và cấp thêm quyền `dynamodb:BatchWriteItem`. Bước này chạy sau khi S3 xác nhận tất cả batch, gồm cả phần dư. Mỗi shard vừa xử lý có một item chứa `folder`, `fileName` và `timeToLive` tính theo epoch giây, hết hạn sau 7 ngày.
+
+Mỗi request ghi tối đa 25 item, với tối đa 16 request đồng thời. Chương trình retry riêng `UnprocessedItems` với thời gian chờ tăng dần. Nếu vẫn còn item chưa được xác nhận, uploader trả lỗi và ghi chúng vào `tracking-pending-*.jsonl` để đối chiếu. Nếu tiến trình dừng sau khi S3 đã nhận dữ liệu và trước khi tracking hoàn tất, cần kiểm tra thủ công trước khi chạy lại.

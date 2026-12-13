@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 APP = Path(__file__).resolve().parent / "build" / "firebase-big-uploader"
+COLONY_DATASET = "com.abi.colony.flow"
 MIB = 1024 * 1024
 LOCAL_MERGE_BYTES = 32 * MIB
 BATCH_BYTES = 500 * MIB
@@ -22,7 +23,7 @@ def event(user, name="start"):
 
 
 def run(archives, merged=None, success=True):
-    result = subprocess.run([APP, "colony", "--local-gz", *archives],
+    result = subprocess.run([APP, COLONY_DATASET, "--local-gz", *archives],
                             cwd=archives[0].parent, capture_output=True, text=True, timeout=30)
     assert (result.returncode == 0) == success, result.stderr + result.stdout
     path = re.search(r"^merged_log=(.+)$", result.stdout, re.M)
@@ -212,31 +213,74 @@ if scenario == "slots":
     sys.exit(2)
 """)
     fake.chmod(0o700)
+    (work / "boto3.py").write_text("""
+import os
+
+class DynamoDB:
+    def query(self, **request):
+        assert request["TableName"] == "FirebaseImportTracking"
+        assert request["ConsistentRead"] is True
+        assert request["ExpressionAttributeValues"] == {
+            ":folder": {"S": "export-data-buckets-colony-flow/2026-12-08/com.abi.colony.flow/"},
+        }
+        if os.getenv("FAKE_QUERY_ERROR"):
+            raise RuntimeError("fixture query failed")
+        if "ExclusiveStartKey" in request:
+            assert request["ExclusiveStartKey"] == {"fileName": {"S": "events_000000000002.gz"}}
+            return {"Items": [{"fileName": {"S": "events_000000000004.gz"}}]}
+        return {"Items": [{"fileName": {"S": "events_000000000002.gz"}}],
+                "LastEvaluatedKey": {"fileName": {"S": "events_000000000002.gz"}}}
+
+    def batch_write_item(self, **request):
+        raise AssertionError("These fixtures allow Query only")
+
+def client(service, *, region_name, config):
+    assert service == "dynamodb" and region_name == "eu-west-1"
+    return DynamoDB()
+""")
+    botocore = work / "botocore"
+    botocore.mkdir()
+    (botocore / "__init__.py").touch()
+    (botocore / "config.py").write_text("class Config:\n    def __init__(self, **kwargs): pass\n")
     stream_slots = 20
     names = [f"events_{i:012d}.gz" for i in range(2, stream_slots + 4)]
-    env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", COLONY_GCP_CREDENTIAL=str(auth),
+    credentials = work / "credentials"
+    credentials.mkdir()
+    (credentials / "colony.json").touch()
+    env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}",
                TEST_GZIP_PAYLOAD=str(payload), LARGE_GZIP_PAYLOAD=str(large_payload),
-               RESUME_GZIP_PAYLOAD=str(resume_payload), TMPDIR=str(work))
+               RESUME_GZIP_PAYLOAD=str(resume_payload), TMPDIR=str(work), PYTHONPATH=str(work))
     env.pop("S3_BUCKET", None)
+    env.pop("FIREBASE_TRACKING", None)
 
-    listed = subprocess.run([APP, "colony", "2026-12-08", "--list"], cwd=work, env=env,
+    listed = subprocess.run([APP, COLONY_DATASET, "2026-12-08", "--list"], cwd=work, env=env,
                             capture_output=True, text=True, timeout=10, check=True)
     assert "gcs_list_pages=3 gcs_list_shards=2" in listed.stdout
     assert [Path(uri).name for uri in listed.stdout.splitlines() if uri.startswith("gs://")] == [names[0], names[2]]
-    missing_bucket = subprocess.run([APP, "colony", "2026-12-08", "--upload", names[0]], cwd=work, env=env,
+    missing_bucket = subprocess.run([APP, COLONY_DATASET, "2026-12-08", "--upload", names[0]], cwd=work, env=env,
                                     capture_output=True, text=True, timeout=10)
     assert missing_bucket.returncode != 0 and "Set S3_BUCKET in .env" in missing_bucket.stderr
     assert "gcs_list_pages=" not in missing_bucket.stdout
     (work / ".env").write_text('S3_BUCKET = "fixture-bucket" # test configuration\n')
-    invalid_bucket = subprocess.run([APP, "colony", "2026-12-08", "--upload", names[0]], cwd=work,
+    invalid_bucket = subprocess.run([APP, COLONY_DATASET, "2026-12-08", "--upload", names[0]], cwd=work,
                                     env=dict(env, S3_BUCKET="s3://fixture-bucket"),
                                     capture_output=True, text=True, timeout=10)
     assert invalid_bucket.returncode != 0 and "S3_BUCKET must be a bucket name" in invalid_bucket.stderr
     for args, error in ((["2026-12-08", "--upload", names[1]], "Requested shard is missing"),
                         (["2026-12-07"], "No matching event shards")):
-        result = subprocess.run([APP, "colony", *args], cwd=work, env=env,
+        result = subprocess.run([APP, COLONY_DATASET, *args], cwd=work, env=env,
                                 capture_output=True, text=True, timeout=10)
         assert result.returncode != 0 and error in result.stderr and "s3_run=" not in result.stdout
+
+    for args in (["2026-12-08"], ["2026-12-08", "--upload", names[0], names[2]]):
+        result = subprocess.run([APP, COLONY_DATASET, *args], cwd=work, env=env, capture_output=True,
+                                text=True, timeout=10, check=True)
+        assert "tracking_mode=read tracking_candidates=2 tracking_skipped=2 tracking_to_process=0" in result.stdout
+        assert "s3_run=" not in result.stdout
+    result = subprocess.run([APP, COLONY_DATASET, "2026-12-08"], cwd=work, env=dict(env, FAKE_QUERY_ERROR="1"),
+                            capture_output=True, text=True, timeout=10)
+    assert result.returncode != 0 and "fixture query failed" in result.stderr
+    assert "s3_run=" not in result.stdout
 
     for stage, expected_error in (("download", "GCS curl exit 56"), ("gunzip", "Truncated gzip stream"),
                                   ("bad-crc", "incorrect data check"),
@@ -247,7 +291,8 @@ if scenario == "slots":
                                   ("changed", "Unexpected GCS HTTP 412")):
         case = work / stage
         case.mkdir()
-        result = subprocess.run([APP, "colony", "2026-12-08", names[0]], cwd=case, env=env,
+        (case / "credentials").symlink_to(credentials, target_is_directory=True)
+        result = subprocess.run([APP, COLONY_DATASET, "2026-12-08", names[0]], cwd=case, env=env,
                                 capture_output=True, text=True, timeout=25)
         merged = next(case.glob("merged-*.txt")).read_text()
         if expected_error is None:
@@ -279,6 +324,7 @@ if scenario == "slots":
 
     case = work / "slots"
     case.mkdir()
+    (case / "credentials").symlink_to(credentials, target_is_directory=True)
 
     def wait_for(condition):
         deadline = time.monotonic() + 10
@@ -294,7 +340,7 @@ if scenario == "slots":
 
     run_log = case / "run.log"
     with run_log.open("w") as output, subprocess.Popen(
-        ["stdbuf", "-oL", APP, "colony", "2026-12-08", *names], cwd=case, env=env,
+        ["stdbuf", "-oL", APP, COLONY_DATASET, "2026-12-08", *names], cwd=case, env=env,
         stdout=output, stderr=subprocess.STDOUT
     ) as process:
         try:
