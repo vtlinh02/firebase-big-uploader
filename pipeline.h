@@ -1,7 +1,6 @@
 #pragma once
 
 #include <chrono>
-#include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
@@ -11,11 +10,7 @@ inline double elapsed(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
-struct Shard {
-    std::string source;
-    std::filesystem::path jsonl;
-};
-
-void processShards(const std::vector<Shard> &shards, int account, unsigned workers, Clock::time_point start,
-                   const std::function<void(const Shard &)> &prepare);
+using StreamReader = std::function<void(int)>;
+void processShards(const std::vector<std::string> &shards, int account, Clock::time_point start,
+                   const std::function<void(const std::string &, const StreamReader &)> &stream);
 void reportMemory(const char *stage);

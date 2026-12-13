@@ -1,11 +1,11 @@
 #include "pipeline.h"
 #include "games.h"
-#include <charconv>
 #include <chrono>
 #include <cerrno>
 #include <cstdlib>
+#include <exception>
+#include <filesystem>
 #include <fcntl.h>
-#include <iomanip>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -16,43 +16,50 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
 
-struct WorkDir {
-    fs::path path;
-    WorkDir() {
-        auto pattern = (fs::temp_directory_path() / "firebase-shard-XXXXXX").string();
-        if (!mkdtemp(pattern.data())) throw std::system_error(errno, std::generic_category(), "mkdtemp");
-        path = pattern;
-    }
-    ~WorkDir() {
-        std::error_code error;
-        fs::remove_all(path, error);
-        if (error) std::cerr << "Temporary directory cleanup: " << error.message() << '\n';
-    }
-};
-
-// Other shards may already have active workers. Spawn subprocesses with posix_spawnp.
-void run(std::string_view operation, std::vector<std::string> args, const fs::path &output) {
+// Each child writes JSONL directly to its shard worker's pipe.
+void streamCommand(std::string_view operation, std::vector<std::string> args, const StreamReader &consume) {
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
+    int pipeFds[2];
+    if (pipe2(pipeFds, O_CLOEXEC) != 0)
+        throw std::system_error(errno, std::generic_category(), "pipe2");
+    const auto [reader, writer] = pipeFds;
     posix_spawn_file_actions_t actions;
     int error = posix_spawn_file_actions_init(&actions);
-    if (error) throw std::system_error(error, std::generic_category(), "spawn actions");
-    error = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, output.c_str(),
-                                             O_CREAT | O_EXCL | O_WRONLY, 0600);
     pid_t pid;
-    if (!error) error = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
-    posix_spawn_file_actions_destroy(&actions);
-    if (error) throw std::system_error(error, std::generic_category(), args.front());
+    if (!error) {
+        error = posix_spawn_file_actions_addclose(&actions, reader);
+        if (!error) error = posix_spawn_file_actions_adddup2(&actions, writer, STDOUT_FILENO);
+        if (!error && writer != STDOUT_FILENO) error = posix_spawn_file_actions_addclose(&actions, writer);
+        if (!error) error = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(writer);
+    if (error) {
+        close(reader);
+        throw std::system_error(error, std::generic_category(), args.front());
+    }
+
+    std::exception_ptr readError;
+    try {
+        consume(reader);
+    } catch (...) {
+        readError = std::current_exception();
+    }
+    // Close before waiting so a writer blocked on a full pipe can exit on failure.
+    close(reader);
     int status;
     rusage usage{};
     while (wait4(pid, &status, 0, &usage) < 0) {
         if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "wait4");
     }
+    if (readError) std::rethrow_exception(readError);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
         throw std::runtime_error(std::string(operation) + " failed");
     std::osyncstream(std::cout) << "child=" << operation << " peak_rss_kib=" << usage.ru_maxrss << '\n';
@@ -77,24 +84,15 @@ bool validDate(const std::string &s) {
 
 int main(int argc, char **argv) try {
     const char *help =
-        "firebase-big-uploader GAME YYYY-MM-DD SHARD.gz [MORE.gz ...] [WORKERS_PER_FILE]\n"
-        "firebase-big-uploader GAME --local-gz PATH [MORE.gz ...] [WORKERS_PER_FILE]\n";
+        "firebase-big-uploader GAME YYYY-MM-DD SHARD.gz [MORE.gz ...]\n"
+        "firebase-big-uploader GAME --local-gz PATH [MORE.gz ...]\n";
     if (argc == 2 && std::string(argv[1]) == "--help") { std::cout << help; return 0; }
     if (argc < 4) throw std::runtime_error(help);
-    unsigned workers = 8;
-    int inputEnd = argc;
-    if (argc > 4 && !std::string_view(argv[argc - 1]).ends_with(".gz")) {
-        std::string_view arg(argv[--inputEnd]);
-        auto [pos, err] = std::from_chars(arg.data(), arg.data() + arg.size(), workers);
-        if (err != std::errc{} || pos != arg.data() + arg.size() || workers == 0)
-            throw std::runtime_error("WORKERS must be a positive integer");
-    }
     const Game *game = nullptr;
     for (const auto &candidate : games) if (candidate.name == argv[1]) game = &candidate;
     if (!game) throw std::runtime_error("Unknown game");
     auto start = Clock::now();
     const double initialCpu = cpuSeconds(RUSAGE_SELF);
-    WorkDir work;
     bool local = std::string_view(argv[2]) == "--local-gz";
     if (!local) {
         if (!validDate(argv[2])) throw std::runtime_error("Expected YYYY-MM-DD");
@@ -105,8 +103,8 @@ int main(int argc, char **argv) try {
         if (setenv("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", credential, 1) < 0)
             throw std::system_error(errno, std::generic_category(), "setenv");
     }
-    std::vector<Shard> shards;
-    for (int i = 3; i < inputEnd; ++i) {
+    std::vector<std::string> shards;
+    for (int i = 3; i < argc; ++i) {
         std::string name = argv[i];
         std::string source;
         if (local) {
@@ -120,29 +118,20 @@ int main(int argc, char **argv) try {
             source = "gs://" + game->bucket + "/" + argv[2] + "/" + game->dataset + "/" + name;
         }
         for (const auto &previous : shards) {
-            if (source == previous.source || (local && fs::equivalent(source, previous.source)))
+            if (source == previous || (local && fs::equivalent(source, previous)))
                 throw std::runtime_error("Duplicate shard");
         }
-        shards.push_back({source, work.path / (std::to_string(i) + ".jsonl")});
+        shards.push_back(std::move(source));
     }
 
-    processShards(shards, game->account, workers, start, [&](const Shard &shard) {
-        const auto preparing = Clock::now();
+    processShards(shards, game->account, start, [&](const std::string &source, const StreamReader &consume) {
         if (local) {
-            run("gzip", {"gzip", "-dc", "--", shard.source}, shard.jsonl);
+            streamCommand("gzip", {"gzip", "-dc", "--", source}, consume);
         } else {
-            run("gcs_stream", {"bash", "-o", "pipefail", "-c",
-                               "gcloud storage cp --quiet --do-not-decompress \"$1\" - | gzip -dc",
-                               "gcs-stream", shard.source}, shard.jsonl);
+            streamCommand("gcs_stream", {"bash", "-o", "pipefail", "-c",
+                                         "gcloud storage cp --quiet --do-not-decompress \"$1\" - | gzip -dc",
+                                         "gcs-stream", source}, consume);
         }
-        const auto ready = Clock::now();
-        std::osyncstream(std::cout) << std::fixed << std::setprecision(6)
-            << "source=" << shard.source
-            << " prepare_start_offset_s=" << std::chrono::duration<double>(preparing - start).count()
-            << " prepare_s=" << std::chrono::duration<double>(ready - preparing).count()
-            << " jsonl_ready_offset_s=" << std::chrono::duration<double>(ready - start).count()
-            << " input_bytes=" << fs::file_size(shard.jsonl)
-            << " workers=" << workers << '\n';
     });
     reportMemory("end");
     const double wall = elapsed(start);

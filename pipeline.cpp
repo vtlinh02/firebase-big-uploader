@@ -6,14 +6,13 @@
 #include <cerrno>
 #include <condition_variable>
 #include <cstdio>
-#include <cstring>
 #include <deque>
 #include <experimental/simd>
 #include <fcntl.h>
 #include <fstream>
-#include <future>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -21,33 +20,15 @@
 #include <utility>
 #include <stdexcept>
 #include <system_error>
-#include <sys/mman.h>
-#include <sys/resource.h>
 #include <unistd.h>
 
 namespace {
 constexpr size_t PartitionCount = 50;
 constexpr size_t BlockBytes = 1024 * 1024;
-constexpr size_t DiscardInputBytes = 4 * BlockBytes;
 constexpr size_t LocalMergeInputBytes = 16 * BlockBytes;
 constexpr size_t BatchBytes = 210 * 1024 * 1024;
 
-struct Mapping {
-    size_t size;
-    const char *data = nullptr;
-    explicit Mapping(const std::filesystem::path &path) : size(std::filesystem::file_size(path)) {
-        if (!size) return;
-        int fd = open(path.c_str(), O_RDONLY);
-        if (fd < 0) throw std::system_error(errno, std::generic_category(), "open JSONL");
-        auto address = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
-        int error = errno;
-        close(fd);
-        if (address == MAP_FAILED) throw std::system_error(error, std::generic_category(), "mmap");
-        data = static_cast<const char *>(address);
-    }
-    ~Mapping() { if (data) munmap(const_cast<char *>(data), size); }
-    Mapping(const Mapping &) = delete;
-};
+constexpr size_t CompressionQueueBytes = 1024 * BlockBytes;
 
 size_t partitionId(std::string_view id) {
     if (id.empty()) return 0;
@@ -63,11 +44,6 @@ struct Batch {
     std::string bytes;
     size_t rows = 0;
 };
-struct Worker {
-    std::array<Batch, PartitionCount> local;
-    size_t rows = 0, failed = 0, missingId = 0;
-};
-
 template<class Fn>
 void scanNewlines(const char *data, size_t start, size_t end, Fn onNewline) {
     namespace sx = std::experimental;
@@ -84,72 +60,6 @@ void scanNewlines(const char *data, size_t start, size_t end, Fn onNewline) {
     for (; start < end; ++start) if (data[start] == '\n') onNewline(start);
 }
 
-template<class Merge>
-Worker convert(const char *data, size_t start, size_t end, int account, Merge merge) {
-    Worker result;
-    const size_t rangeStart = start;
-    eventcore::FirebaseReformat formatter;
-    simdjson::ondemand::parser parser;
-    std::vector<int8_t> scratch;
-    std::stringstream stream;
-    std::string id;
-    std::vector<std::pair<size_t, std::string>> formatted;
-    size_t rowStart = start;
-    auto convertRow = [&](size_t rowEnd) {
-        // The formatter uses std::fixed for some fields. Start each event with
-        // fresh stream formatting regardless of which worker handles it.
-        stream.unsetf(std::ios_base::floatfield);
-        stream.precision(6);
-        auto [row, ok] = formatter.reformatRow(account, {data + rowStart, rowEnd - rowStart},
-                                                scratch, parser, stream, id);
-        rowStart = rowEnd + 1;
-        ++result.rows;
-        if (!ok) { ++result.failed; return; }
-        result.missingId += id.empty();
-        formatted.emplace_back(partitionId(id), std::move(row));
-    };
-
-    const long osPage = sysconf(_SC_PAGESIZE);
-    if (osPage <= 0) throw std::runtime_error("Cannot determine mmap page size");
-    // Only advise on whole OS pages inside this worker's byte range.
-    size_t discardFrom = start + (osPage - start % osPage) % osPage;
-    while (start < end) {
-        size_t blockEnd = start + std::min(end - start, BlockBytes);
-        const bool atEnd = blockEnd == end;
-        const size_t scannedBytes = blockEnd - rangeStart;
-        if (!atEnd) {
-            size_t aligned = blockEnd - blockEnd % osPage;
-            size_t nextEnd = blockEnd + std::min(end - blockEnd, BlockBytes);
-            // Advisory read-ahead. mmap on demand also works if the kernel declines the hint.
-            madvise(const_cast<char *>(data + aligned), nextEnd - aligned, MADV_WILLNEED);
-        }
-        scanNewlines(data, start, blockEnd, convertRow);
-        if (atEnd && rowStart < end) convertRow(end);
-        for (const auto &[partition, row] : formatted) {
-            auto &local = result.local[partition];
-            local.bytes.append(row);
-            ++local.rows;
-        }
-        formatted.clear();
-        if (atEnd || scannedBytes % DiscardInputBytes == 0) {
-            // Keep the current block and the start of any unfinished row until they are safe to discard.
-            size_t consumed = atEnd ? end : std::min(start, rowStart);
-            size_t discardEnd = consumed - consumed % osPage;
-            if (discardEnd > discardFrom) {
-                if (madvise(const_cast<char *>(data + discardFrom), discardEnd - discardFrom,
-                            MADV_DONTNEED) != 0)
-                    throw std::system_error(errno, std::generic_category(), "madvise(MADV_DONTNEED)");
-                discardFrom = discardEnd;
-            }
-        }
-        if (atEnd || scannedBytes % LocalMergeInputBytes == 0) {
-            merge(result.local);
-        }
-        start = blockEnd;
-    }
-    return result;
-}
-
 struct GlobalPartition {
     std::mutex mutex;
     Batch open;
@@ -161,53 +71,69 @@ struct BatchJob {
     std::string bytes;
 };
 
-// The compression queue is unbounded. The threads are destroyed first, while the
-// queue, condition variable and callback are still alive (also on unwind).
-class BatchPool {
+template<class Job>
+class ThreadPool {
+    struct PendingJob {
+        Job job;
+        size_t bytes;
+    };
     std::mutex mutex;
     std::condition_variable_any ready;
-    std::deque<BatchJob> pending;
+    std::condition_variable space;
+    const size_t queueLimit;
+    std::deque<PendingJob> pending;
     size_t queuedBytes = 0, peakBytes = 0;
     bool closed = false;
     std::exception_ptr error;
-    std::function<void(BatchJob)> handle;
+    std::function<void(Job)> handle;
+    // Join threads before their shared state is destroyed, including on unwind.
     std::vector<std::jthread> threads;
 
     void run(std::stop_token stop) {
         try {
             for (;;) {
-                BatchJob job;
+                Job job;
                 {
                     std::unique_lock lock(mutex);
                     ready.wait(lock, stop, [&] { return closed || error || !pending.empty(); });
                     if (stop.stop_requested() || error || pending.empty()) return;
-                    queuedBytes -= pending.front().bytes.size();
-                    job = std::move(pending.front());
+                    queuedBytes -= pending.front().bytes;
+                    job = std::move(pending.front().job);
                     pending.pop_front();
                 }
+                space.notify_all();
                 handle(std::move(job));
             }
         } catch (...) {
             {
                 std::lock_guard lock(mutex);
                 if (!error) error = std::current_exception();
+                pending.clear();
+                queuedBytes = 0;
             }
             ready.notify_all();
+            space.notify_all();
         }
     }
 
 public:
-    BatchPool(size_t count, std::function<void(BatchJob)> callback) : handle(std::move(callback)) {
+    ThreadPool(size_t count, std::function<void(Job)> callback,
+               size_t maxQueuedBytes = std::numeric_limits<size_t>::max())
+        : queueLimit(maxQueuedBytes), handle(std::move(callback)) {
+        threads.reserve(count);
         for (size_t i = 0; i < count; ++i)
             threads.emplace_back([this](std::stop_token stop) { run(stop); });
     }
 
-    void submit(BatchJob job) {
+    void submit(Job job, size_t bytes = 0) {
         {
-            std::lock_guard lock(mutex);
+            const size_t maxBefore = queueLimit - std::min(bytes, queueLimit);
+            std::unique_lock lock(mutex);
+            space.wait(lock, [&] { return closed || error || queuedBytes <= maxBefore; });
             if (error) std::rethrow_exception(error);
-            pending.push_back(std::move(job));
-            queuedBytes += pending.back().bytes.size();
+            if (closed) throw std::logic_error("Submit to a closed pool");
+            pending.push_back({std::move(job), bytes});
+            queuedBytes += bytes;
             peakBytes = std::max(peakBytes, queuedBytes);
         }
         ready.notify_one();
@@ -220,6 +146,7 @@ public:
             closed = true;
         }
         ready.notify_all();
+        space.notify_all();
         for (auto &thread : threads) thread.join();
         if (error) std::rethrow_exception(error);
         return peakBytes;
@@ -256,7 +183,7 @@ void compressBatch(BatchJob job, CompressionStats &stats) {
     stats.record(job, rawBytes, size);
 }
 
-void mergeLocal(Batch &local, GlobalPartition &global, size_t id, BatchPool &compression) {
+void mergeLocal(Batch &local, GlobalPartition &global, size_t id, ThreadPool<BatchJob> &compression) {
     if (local.rows == 0) return;
     Batch sealed;
     size_t sequence;
@@ -274,7 +201,8 @@ void mergeLocal(Batch &local, GlobalPartition &global, size_t id, BatchPool &com
         sealed = std::exchange(open, Batch{});
         sequence = ++global.batches;
     }
-    compression.submit({id, sequence, sealed.rows, std::move(sealed.bytes)});
+    const size_t bytes = sealed.bytes.size();
+    compression.submit({id, sequence, sealed.rows, std::move(sealed.bytes)}, bytes);
 }
 
 struct MergedLog {
@@ -305,61 +233,106 @@ struct MergedLog {
 
 struct Counts {
     size_t rows = 0, failed = 0, missingId = 0;
-    double convertSeconds = 0, mergeSeconds = 0;
     Counts &operator+=(const Counts &other) {
         rows += other.rows;
         failed += other.failed;
         missingId += other.missingId;
-        convertSeconds += other.convertSeconds;
-        mergeSeconds += other.mergeSeconds;
         return *this;
     }
 };
 
 using GlobalPartitions = std::array<GlobalPartition, PartitionCount>;
 
-Counts processFile(const Shard &shard, int account, unsigned workers, GlobalPartitions &globals,
-                   BatchPool &compression, MergedLog &log,
-                   Clock::time_point runStart, Clock::time_point convertStart) {
-    Mapping input(shard.jsonl);
-    std::vector<std::pair<size_t, size_t>> ranges;
-    size_t begin = 0;
-    workers = static_cast<unsigned>(std::min<size_t>(workers, input.size));
-    for (size_t i = 1; i <= workers && begin < input.size; ++i) {
-        size_t cut = (input.size / workers) * i + ((input.size % workers) * i) / workers;
-        if (cut <= begin) continue;
-        if (cut < input.size && input.data[cut - 1] != '\n') {
-            auto lf = static_cast<const char *>(memchr(input.data + cut, '\n', input.size - cut));
-            cut = lf ? size_t(lf - input.data) + 1 : input.size;
-        }
-        ranges.emplace_back(begin, cut);
-        begin = cut;
-    }
-    std::vector<std::future<Counts>> jobs;
-    for (auto [first, last] : ranges) {
-        jobs.push_back(std::async(std::launch::async, [&, first, last] {
-            const auto workerStart = Clock::now();
-            double mergeSeconds = 0;
-            auto worker = convert(input.data, first, last, account, [&](auto &local) {
-                const auto mergeStart = Clock::now();
-                for (size_t id = 0; id < PartitionCount; ++id)
-                    mergeLocal(local[id], globals[id], id, compression);
-                mergeSeconds += elapsed(mergeStart);
-            });
-            const double conversion = elapsed(workerStart) - mergeSeconds;
-            return Counts{worker.rows, worker.failed, worker.missingId, conversion, mergeSeconds};
-        }));
-    }
+Counts processStream(const std::string &source, int account, GlobalPartitions &globals,
+                     ThreadPool<BatchJob> &compression, MergedLog &log, Clock::time_point runStart,
+                     const std::function<void(const std::string &, const StreamReader &)> &stream) {
+    const auto started = Clock::now();
+    Clock::time_point firstRow{}, eof;
     Counts total;
-    for (auto &job : jobs) total += job.get();
+    std::array<Batch, PartitionCount> local;
+    eventcore::FirebaseReformat formatter;
+    simdjson::ondemand::parser parser;
+    std::vector<int8_t> scratch;
+    std::stringstream formatted;
+    std::string id, partial;
+    auto input = std::make_unique_for_overwrite<char[]>(BlockBytes);
+    size_t scanned = 0, inputBytes = 0;
+    double readSeconds = 0, mergeSeconds = 0, convertSeconds = 0;
+
+    auto convertRow = [&](std::string_view line) {
+        if (total.rows == 0) firstRow = Clock::now();
+        ++total.rows;
+        formatted.unsetf(std::ios_base::floatfield);
+        formatted.precision(6);
+        auto [row, ok] = formatter.reformatRow(account, line, scratch, parser, formatted, id);
+        if (!ok) { ++total.failed; return; }
+        total.missingId += id.empty();
+        auto &batch = local[partitionId(id)];
+        batch.bytes.append(row);
+        ++batch.rows;
+    };
+    auto merge = [&] {
+        const auto mergeStart = Clock::now();
+        for (size_t partition = 0; partition < PartitionCount; ++partition)
+            mergeLocal(local[partition], globals[partition], partition, compression);
+        mergeSeconds += elapsed(mergeStart);
+    };
+
+    stream(source, [&](int fd) {
+        for (;;) {
+            const auto readStart = Clock::now();
+            ssize_t size;
+            do {
+                size = read(fd, input.get(), std::min(BlockBytes, LocalMergeInputBytes - scanned));
+            } while (size < 0 && errno == EINTR);
+            const int readError = errno;
+            readSeconds += elapsed(readStart);
+            if (size < 0) throw std::system_error(readError, std::generic_category(), "read JSONL");
+            if (size == 0) break;
+
+            const auto converting = Clock::now();
+            size_t rowStart = 0;
+            const size_t bytes = static_cast<size_t>(size);
+            scanNewlines(input.get(), 0, bytes, [&](size_t rowEnd) {
+                std::string_view line(input.get() + rowStart, rowEnd - rowStart);
+                if (partial.empty()) {
+                    convertRow(line);
+                } else {
+                    partial.append(line);
+                    convertRow(partial);
+                    partial.clear();
+                }
+                rowStart = rowEnd + 1;
+            });
+            if (rowStart < bytes) partial.append(input.get() + rowStart, bytes - rowStart);
+            convertSeconds += elapsed(converting);
+            inputBytes += bytes;
+            scanned += bytes;
+            if (scanned == LocalMergeInputBytes) {
+                merge();
+                scanned = 0;
+            }
+        }
+        eof = Clock::now();
+    });
+    // The downloader and gzip both succeeded. Handle an unterminated final line.
+    if (!partial.empty()) {
+        const auto converting = Clock::now();
+        convertRow(partial);
+        convertSeconds += elapsed(converting);
+    }
+    merge();
     const auto merged = Clock::now();
-    log.record(shard.source);
-    std::osyncstream(std::cout) << "merged_source=" << shard.source << " rows=" << total.rows
+    log.record(source);
+    std::osyncstream(std::cout) << std::fixed << std::setprecision(6)
+        << "merged_source=" << source << " rows=" << total.rows
         << " converted=" << total.rows - total.failed << " failed=" << total.failed
-        << " worker_convert_s=" << total.convertSeconds << " worker_merge_s=" << total.mergeSeconds
-        << " read_convert_merge_s=" << std::chrono::duration<double>(merged - convertStart).count()
-        << std::fixed << std::setprecision(6)
-        << " convert_start_offset_s=" << std::chrono::duration<double>(convertStart - runStart).count()
+        << " input_bytes=" << inputBytes << " workers=1"
+        << " worker_convert_s=" << convertSeconds << " worker_merge_s=" << mergeSeconds
+        << " stream_read_s=" << readSeconds
+        << " stream_start_offset_s=" << std::chrono::duration<double>(started - runStart).count()
+        << " first_row_offset_s=" << (total.rows ? std::chrono::duration<double>(firstRow - runStart).count() : -1.0)
+        << " stream_eof_offset_s=" << std::chrono::duration<double>(eof - runStart).count()
         << " merge_done_offset_s=" << std::chrono::duration<double>(merged - runStart).count() << '\n';
     return total;
 }
@@ -379,108 +352,34 @@ void reportMemory(const char *stage) {
     std::cout << '\n';
 }
 
-void processShards(const std::vector<Shard> &shards, int account, unsigned workers, Clock::time_point start,
-                   const std::function<void(const Shard &)> &prepare) {
+void processShards(const std::vector<std::string> &shards, int account, Clock::time_point start,
+                   const std::function<void(const std::string &, const StreamReader &)> &stream) {
     GlobalPartitions globals;
     CompressionStats stats{start};
-    BatchPool compression(16, [&](BatchJob job) { compressBatch(std::move(job), stats); });
+    ThreadPool<BatchJob> compression(16, [&](BatchJob job) { compressBatch(std::move(job), stats); },
+                                     CompressionQueueBytes);
     MergedLog log;
-    constexpr size_t prepareThreads = 4;
-    constexpr size_t convertThreads = 4;
-    constexpr size_t maxPrefetched = 8;
-    std::mutex stateMutex;
-    std::condition_variable_any stateChanged;
-    std::deque<size_t> ready;
-    size_t nextIndex = 0;
-    // A shard counts from reservation for download until a converter takes it.
-    size_t prefetched = 0;
     Counts total;
-    std::exception_ptr processingError;
+    std::mutex totalMutex;
 
-    auto prepareFiles = [&](std::stop_token stop) {
-        for (;;) {
-            size_t index;
-            {
-                std::unique_lock lock(stateMutex);
-                stateChanged.wait(lock, stop, [&] {
-                    return processingError || nextIndex == shards.size() || prefetched < maxPrefetched;
-                });
-                if (stop.stop_requested() || processingError || nextIndex == shards.size()) return;
-                index = nextIndex++;
-                ++prefetched;
-            }
-            prepare(shards[index]);
-            {
-                std::lock_guard lock(stateMutex);
-                ready.push_back(index);
-            }
-            stateChanged.notify_all();
-        }
-    };
-
-    auto convertFiles = [&](std::stop_token stop) {
-        for (;;) {
-            size_t index;
-            Clock::time_point convertStart;
-            {
-                std::unique_lock lock(stateMutex);
-                stateChanged.wait(lock, stop, [&] {
-                    return processingError || !ready.empty() || (nextIndex == shards.size() && prefetched == 0);
-                });
-                if (stop.stop_requested() || processingError || ready.empty()) return;
-                index = ready.front();
-                ready.pop_front();
-                --prefetched;
-                convertStart = Clock::now();
-            }
-            stateChanged.notify_all();
-            const auto &shard = shards[index];
-            const auto counts = processFile(shard, account, workers, globals, compression, log, start, convertStart);
-            std::filesystem::remove(shard.jsonl);
-            {
-                std::lock_guard lock(stateMutex);
-                total += counts;
-            }
-        }
-    };
-
-    auto recordError = [&] {
-        {
-            std::lock_guard lock(stateMutex);
-            if (!processingError) processingError = std::current_exception();
-        }
-        stateChanged.notify_all();
-    };
-    auto runStage = [&](auto stage) {
-        return [&, stage](std::stop_token stop) {
-            try {
-                stage(stop);
-            } catch (...) {
-                recordError();
-            }
-        };
-    };
-
-    std::vector<std::jthread> threads;
-    threads.reserve(prepareThreads + convertThreads);
-    try {
-        for (size_t i = 0; i < convertThreads; ++i)
-            threads.emplace_back(runStage(convertFiles));
-        for (size_t i = 0; i < prepareThreads; ++i)
-            threads.emplace_back(runStage(prepareFiles));
-    } catch (...) {
-        recordError();
-    }
-    for (auto &thread : threads) thread.join();
-    if (processingError) std::rethrow_exception(processingError);
+    constexpr size_t streamThreads = 16;
+    ThreadPool<const std::string *> workers(std::min(streamThreads, shards.size()), [&](const std::string *source) {
+        const auto counts = processStream(*source, account, globals, compression, log, start, stream);
+        std::lock_guard lock(totalMutex);
+        total += counts;
+    });
+    for (const auto &source : shards) workers.submit(&source);
+    workers.finish();
     // All producers have joined. Flush the shared tails once for the entire run.
     auto flushing = Clock::now();
     size_t fullBatches = 0;
     for (size_t id = 0; id < globals.size(); ++id) {
         auto &global = globals[id];
         fullBatches += global.batches;
-        if (global.open.rows)
-            compression.submit({id, ++global.batches, global.open.rows, std::move(global.open.bytes)});
+        if (global.open.rows) {
+            const size_t bytes = global.open.bytes.size();
+            compression.submit({id, ++global.batches, global.open.rows, std::move(global.open.bytes)}, bytes);
+        }
     }
     const size_t rawQueuePeak = compression.finish();
     const double compressionTail = std::chrono::duration<double>(stats.lastBatch - log.lastMerge).count();

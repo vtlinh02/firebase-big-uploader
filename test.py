@@ -19,9 +19,8 @@ def event(user, name="start"):
                        "event_params": [], "user_properties": [], "user_pseudo_id": user})
 
 
-def run(archives, workers, merged=None, success=True):
-    args = [] if workers is None else [str(workers)]
-    result = subprocess.run([APP, "colony", "--local-gz", *archives, *args],
+def run(archives, merged=None, success=True):
+    result = subprocess.run([APP, "colony", "--local-gz", *archives],
                             cwd=archives[0].parent, capture_output=True, text=True, timeout=30)
     assert (result.returncode == 0) == success, result.stderr + result.stdout
     path = re.search(r"^merged_log=(.+)$", result.stdout, re.M)
@@ -41,9 +40,8 @@ with tempfile.TemporaryDirectory() as directory:
     records = [event("abc"), event(None), "{", event("abc", "x" * (3 * MIB)),
                event(""), event("abc"), event("a")]
     a.write_bytes(gzip.compress("\n".join(records).encode()))
-    reference = run([a], 1, [a])
+    reference = run([a], [a])
     assert "rows=7 converted=6 failed=1 empty_or_missing_id=2" in reference
-    assert batches(reference) == batches(run([a], 14, [a]))
     compressed = re.findall(r" zstd_bytes=(\d+) compressed_offset_s=", reference)
     assert len(compressed) == 3 and all(int(size) > 0 for size in compressed)
     assert {part: rows for part, _, rows, _ in batches(reference)} == {0: 2, 31: 3, 46: 1}
@@ -54,16 +52,16 @@ with tempfile.TemporaryDirectory() as directory:
         shard = Path(directory) / f"shard-{i}.gz"
         shard.write_bytes(gzip.compress(b""))
         shards.append(shard)
-    default_run = run(shards, None, shards)
-    assert len(re.findall(r" workers=8$", default_run, re.M)) == 16
+    default_run = run(shards, shards)
+    assert len(re.findall(r" workers=1 ", default_run)) == 16
     assert batches(reference) == batches(default_run)
-    assert "batches=0" in run([b], 14, [b])
+    assert "batches=0" in run([b], [b])
     b.write_bytes(gzip.compress(event("abc").encode())[:-3])
-    run([a, b], 1, success=False)
-    run([a, b, b], 4, success=False)
+    run([a, b], success=False)
+    run([a, b, b], success=False)
     alias = Path(directory) / "alias.gz"
     os.link(a, alias)
-    run([a, alias], 1, success=False)
+    run([a, alias], success=False)
     extra = Path(directory) / "extra.gz"
 
     # Input whitespace distinguishes the 16 MiB merge schedule from 8 MiB.
@@ -74,7 +72,7 @@ with tempfile.TemporaryDirectory() as directory:
         with gzip.open(archive, "wb", compresslevel=1) as output:
             for _ in range(count):
                 output.write(row)
-    one, = batches(run([a], 1, [a]))
+    one, = batches(run([a], [a]))
     size, remainder = divmod(one[3], rows_per_shard)
     assert one[:3] == (31, 1, rows_per_shard) and remainder == 0
 
@@ -82,11 +80,11 @@ with tempfile.TemporaryDirectory() as directory:
     sealed_rows = next(count for count in merge_rows if count * size >= 210 * MIB)
     assert sealed_rows * size > 210 * MIB
     remaining = total_rows - sealed_rows
-    assert batches(run([extra], 1, [extra])) == [
+    assert batches(run([extra], [extra])) == [
         (31, 1, sealed_rows, sealed_rows * size), (31, 2, remaining, remaining * size)]
 
     # Multiple workers and shards share the same global partition.
-    both = run([a, b], 3, [a, b])
+    both = run([a, b], [a, b])
     assert "batches_before_final_flush=1" in both
     first, tail = batches(both)
     assert first[:2] == (31, 1) and tail[:2] == (31, 2)
@@ -100,11 +98,12 @@ with tempfile.TemporaryDirectory() as directory:
     # Keep the gzip member larger than gzip's read buffer while the writer stays open.
     name = "".join(random.Random(0).choices(string.ascii_letters, k=2 * MIB))
     payload.write_bytes(gzip.compress((event("abc", name) + "\n").encode()))
-    # This shard alone seals a batch before it releases its slot.
+    # Enough decoded rows to seal a batch while the GCS pipe is still open.
     large_payload = work / "large.gz"
     large_row = (event("abc", "x" * MIB) + "\n").encode()
+    large_rows = 280
     with gzip.open(large_payload, "wb", compresslevel=1) as output:
-        for _ in range(215):
+        for _ in range(large_rows):
             output.write(large_row)
     fake = work / "gcloud"
     fake.write_text("""#!/usr/bin/env python3
@@ -117,7 +116,7 @@ scenario = Path.cwd().name
 payload_file = "LARGE_GZIP_PAYLOAD" if scenario == "slots" and name == "events_000000000003.gz" else "TEST_GZIP_PAYLOAD"
 payload = Path(os.environ[payload_file]).read_bytes()
 if scenario == "gunzip":
-    payload = b"invalid gzip"
+    payload = payload[:-8]
 sys.stdout.buffer.write(payload)
 sys.stdout.buffer.flush()
 if scenario == "download":
@@ -132,8 +131,8 @@ if scenario == "slots":
     sys.exit(2)
 """)
     fake.chmod(0o700)
-    download_slots = 4
-    names = [f"events_{i:012d}.gz" for i in range(2, 16)]
+    stream_slots = 16
+    names = [f"events_{i:012d}.gz" for i in range(2, stream_slots + 4)]
     env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", COLONY_GCP_CREDENTIAL=str(fake),
                TEST_GZIP_PAYLOAD=str(payload), LARGE_GZIP_PAYLOAD=str(large_payload), TMPDIR=str(work))
     for stage in ("download", "gunzip"):
@@ -143,13 +142,14 @@ if scenario == "slots":
                                 capture_output=True, text=True, timeout=15)
         assert failed.returncode != 0 and "gcs_stream failed" in failed.stderr, failed.stderr
         assert not next(case.glob("merged-*.txt")).read_text()
-        assert not list(work.glob("firebase-shard-*"))
+        assert "total_s=" not in failed.stdout
+        assert not list(work.rglob("*.jsonl"))
 
     case = work / "slots"
     case.mkdir()
 
     def wait_for(condition):
-        deadline = time.monotonic() + 5
+        deadline = time.monotonic() + 10
         while not condition():
             assert time.monotonic() < deadline, "Timed out waiting for shard progress"
             time.sleep(0.01)
@@ -160,30 +160,29 @@ if scenario == "slots":
     def release(index):
         (case / (names[index] + ".release")).touch()
 
-    with (case / "run.log").open("w") as output, subprocess.Popen(
-        [APP, "colony", "2026-12-08", *names], cwd=case, env=env,
+    run_log = case / "run.log"
+    with run_log.open("w") as output, subprocess.Popen(
+        ["stdbuf", "-oL", APP, "colony", "2026-12-08", *names], cwd=case, env=env,
         stdout=output, stderr=subprocess.STDOUT
     ) as process:
         try:
-            wait_for(lambda: len(started()) >= download_slots)
-            assert started() == names[:download_slots]
-            # JSONL must grow while the downloader is still blocked.
-            jsonl = next(work.glob("firebase-shard-*/3.jsonl"))
-            wait_for(lambda: jsonl.stat().st_size > 0)
+            wait_for(lambda: len(started()) >= stream_slots)
+            assert started() == names[:stream_slots]
+            # Compression must begin while all GCS writers are still held open.
+            wait_for(lambda: re.search(r"^partition=", run_log.read_text(), re.M))
             assert not next(case.glob("merged-*.txt")).read_text()
+            assert not list(work.rglob("*.jsonl"))
             # Out-of-order download completions each start one new download.
             release(1)
-            wait_for(lambda: len(started()) >= download_slots + 1)
-            assert started() == names[:download_slots + 1]
+            wait_for(lambda: len(started()) >= stream_slots + 1)
+            assert started() == names[:stream_slots + 1]
             release(2)
-            wait_for(lambda: len(started()) >= download_slots + 2)
-            assert started() == names[:download_slots + 2]
+            wait_for(lambda: started() == names)
         finally:
             (case / "release-all").touch()
-        output = case / "run.log"
-        assert process.wait(timeout=30) == 0, output.read_text()
-        log = output.read_text()
-        rows = len(names) - 1 + 215
+        assert process.wait(timeout=30) == 0, run_log.read_text()
+        log = run_log.read_text()
+        rows = len(names) - 1 + large_rows
         assert f"rows={rows} converted={rows} failed=0" in log
         assert "batches_before_final_flush=1" in log
         peak = re.search(r"raw_queue_peak_bytes=(\d+)", log)
@@ -195,16 +194,10 @@ if scenario == "slots":
                 stages.setdefault(Path(source).name, {}).update(
                     (key, float(value)) for key, value in re.findall(r"(\w+_offset_s)=([\d.]+)", line))
         assert set(stages) == set(names)
-        assert all(shard["prepare_start_offset_s"] <= shard["jsonl_ready_offset_s"]
-                   <= shard["convert_start_offset_s"] <= shard["merge_done_offset_s"]
+        assert all(shard["stream_start_offset_s"] <= shard["first_row_offset_s"]
+                   <= shard["stream_eof_offset_s"] <= shard["merge_done_offset_s"]
                    for shard in stages.values())
-        assert stages[names[4]]["prepare_start_offset_s"] < stages[names[1]]["merge_done_offset_s"]
-        for start, end, limit in (
-            ("prepare_start_offset_s", "jsonl_ready_offset_s", 4),
-            ("prepare_start_offset_s", "convert_start_offset_s", 8),
-            ("convert_start_offset_s", "merge_done_offset_s", 4),
-        ):
-            intervals = [(shard[start], shard[end]) for shard in stages.values()]
-            assert max(sum(begin <= t < finish for begin, finish in intervals) for t, _ in intervals) <= limit
+        intervals = [(s["stream_start_offset_s"], s["merge_done_offset_s"]) for s in stages.values()]
+        assert max(sum(begin <= t < finish for begin, finish in intervals) for t, _ in intervals) == stream_slots
 
-print("Passed streaming gzip, staged shard limits, error handling, 16 MiB merges and whole 210 MiB batches.")
+print("Passed 16 concurrent streams, conversion before EOF, stream failures, 16 MiB merges and whole 210 MiB batches.")
