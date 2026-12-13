@@ -14,7 +14,7 @@ build/%.o: %.cpp | build
 build/simdjson.o: deps/simdjson/simdjson.cpp | build
 	$(CXX) $(FLAGS) -c $< -o $@
 
-build/firebase-big-uploader: build/main.o build/pipeline.o build/FirebaseReformat.o build/simdjson.o
+build/firebase-big-uploader: build/main.o build/gcs.o build/pipeline.o build/FirebaseReformat.o build/simdjson.o
 	$(CXX) $(LDFLAGS) -pthread $^ $(ZSTD_LIB) -lz -o $@
 
 -include build/*.d

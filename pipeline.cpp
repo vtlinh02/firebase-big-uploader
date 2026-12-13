@@ -32,7 +32,7 @@ constexpr size_t BatchBytes = 210 * 1024 * 1024;
 constexpr size_t CompressionQueueBatches = 16;
 
 class GzipInput {
-    int fd;
+    const ReadBytes &readBytes;
     z_stream decoder{};
     std::array<Bytef, 64 * 1024> compressed;
     bool inputEnded = false;
@@ -41,11 +41,7 @@ class GzipInput {
 
     void refill() {
         const auto start = Clock::now();
-        ssize_t count;
-        do {
-            count = ::read(fd, compressed.data(), compressed.size());
-        } while (count < 0 && errno == EINTR);
-        if (count < 0) throw std::system_error(errno, std::generic_category(), "read gzip");
+        const size_t count = readBytes(compressed.data(), compressed.size());
         readSeconds += elapsed(start);
         inputEnded = count == 0;
         decoder.next_in = compressed.data();
@@ -56,7 +52,7 @@ public:
     double readSeconds = 0;
     double inflateSeconds = 0;
 
-    explicit GzipInput(int fd) : fd(fd) {
+    explicit GzipInput(const ReadBytes &readBytes) : readBytes(readBytes) {
         // Add 16 to the window size to require the gzip header and trailer.
         const int status = inflateInit2(&decoder, MAX_WBITS + 16);
         if (status != Z_OK) throw std::runtime_error(std::string("gzip init: ") + zError(status));
@@ -330,7 +326,7 @@ using GlobalPartitions = std::array<GlobalPartition, PartitionCount>;
 
 Counts processStream(const std::string &source, int account, GlobalPartitions &globals,
                      ThreadPool<BatchJob> &compression, MergedLog &log, Clock::time_point runStart,
-                     const std::function<void(const std::string &, const StreamReader &)> &stream) {
+                     const StreamSource &stream) {
     const auto started = Clock::now();
     Clock::time_point firstRow{}, eof;
     Counts total;
@@ -363,8 +359,8 @@ Counts processStream(const std::string &source, int account, GlobalPartitions &g
         mergeSeconds += elapsed(mergeStart);
     };
 
-    stream(source, [&](int fd) {
-        GzipInput gzip(fd);
+    stream(source, [&](const ReadBytes &readBytes) {
+        GzipInput gzip(readBytes);
         for (;;) {
             const size_t bytes = gzip.read(input.get(), std::min(BlockBytes, LocalMergeInputBytes - scanned));
             if (bytes == 0) break;
@@ -433,7 +429,7 @@ void reportMemory(const char *stage) {
 }
 
 void processShards(const std::vector<std::string> &shards, int account, Clock::time_point start,
-                   const std::function<void(const std::string &, const StreamReader &)> &stream) {
+                   const StreamSource &stream) {
     GlobalPartitions globals;
     CompressionStats stats{start};
     ThreadPool<BatchJob> compression(16, [&](BatchJob job) { compressBatch(std::move(job), stats); },

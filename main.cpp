@@ -1,9 +1,9 @@
 #include "pipeline.h"
 #include "games.h"
+#include "gcs.h"
 #include <chrono>
 #include <cerrno>
 #include <cstdlib>
-#include <exception>
 #include <filesystem>
 #include <fcntl.h>
 #include <iostream>
@@ -11,66 +11,25 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <spawn.h>
-#include <syncstream>
 #include <sys/resource.h>
-#include <sys/wait.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
 
 namespace fs = std::filesystem;
 
-// The downloader writes compressed bytes to its shard worker's pipe.
-void streamGcs(const std::string &source, const StreamReader &consume) {
-    std::vector<std::string> args{"gcloud", "storage", "cp", "--quiet", "--do-not-decompress", source, "-"};
-    std::vector<char *> argv;
-    for (auto &arg : args) argv.push_back(arg.data());
-    argv.push_back(nullptr);
-    int pipeFds[2];
-    if (pipe2(pipeFds, O_CLOEXEC) != 0)
-        throw std::system_error(errno, std::generic_category(), "pipe2");
-    const auto [reader, writer] = pipeFds;
-    posix_spawn_file_actions_t actions;
-    int error = posix_spawn_file_actions_init(&actions);
-    pid_t pid;
-    if (!error) {
-        error = posix_spawn_file_actions_addclose(&actions, reader);
-        if (!error) error = posix_spawn_file_actions_adddup2(&actions, writer, STDOUT_FILENO);
-        if (!error && writer != STDOUT_FILENO) error = posix_spawn_file_actions_addclose(&actions, writer);
-        if (!error) error = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
-        posix_spawn_file_actions_destroy(&actions);
-    }
-    close(writer);
-    if (error) {
-        close(reader);
-        throw std::system_error(error, std::generic_category(), args.front());
-    }
-
-    std::exception_ptr readError;
-    try {
-        consume(reader);
-    } catch (...) {
-        readError = std::current_exception();
-    }
-    // Close before waiting so a writer blocked on a full pipe can exit on failure.
-    close(reader);
-    int status;
-    rusage usage{};
-    while (wait4(pid, &status, 0, &usage) < 0) {
-        if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "wait4");
-    }
-    if (readError) std::rethrow_exception(readError);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-        throw std::runtime_error("gcloud download failed: " + source);
-    std::osyncstream(std::cout) << "child=gcloud peak_rss_kib=" << usage.ru_maxrss << '\n';
-}
-
-void streamLocal(const std::string &source, const StreamReader &consume) {
+void streamLocal(const std::string &source, const StreamConsumer &consume) {
     int fd = open(source.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) throw std::system_error(errno, std::generic_category(), "open gzip archive");
     try {
-        consume(fd);
+        consume([fd](void *buffer, size_t capacity) {
+            ssize_t count;
+            do {
+                count = read(fd, buffer, capacity);
+            } while (count < 0 && errno == EINTR);
+            if (count < 0) throw std::system_error(errno, std::generic_category(), "read gzip archive");
+            return static_cast<size_t>(count);
+        });
     } catch (...) {
         close(fd);
         throw;
@@ -137,11 +96,12 @@ int main(int argc, char **argv) try {
         shards.push_back(std::move(source));
     }
 
-    processShards(shards, game->account, start, [&](const std::string &source, const StreamReader &consume) {
+    GcsClient gcs;
+    processShards(shards, game->account, start, [&](const std::string &source, const StreamConsumer &consume) {
         if (local) {
             streamLocal(source, consume);
         } else {
-            streamGcs(source, consume);
+            gcs.stream(source, consume);
         }
     });
     reportMemory("end");

@@ -114,23 +114,71 @@ with tempfile.TemporaryDirectory() as directory:
     with gzip.open(large_payload, "wb", compresslevel=1) as output:
         for _ in range(large_rows):
             output.write(large_row)
-    fake = work / "gcloud"
-    fake.write_text("""#!/usr/bin/env python3
+    resume_payload = work / "resume.gz"
+    resume_rows = 19
+    with gzip.open(resume_payload, "wb", compresslevel=1) as output:
+        for _ in range(resume_rows - 1):
+            output.write(large_row)
+        output.write((event("different-user", name) + "\n").encode())
+    resume_reference = run([resume_payload], [resume_payload])
+    assert f"rows={resume_rows} converted={resume_rows} failed=0" in resume_reference
+
+    auth = work / "gcloud"
+    auth.write_text("""#!/bin/sh
+test "$*" = 'auth print-access-token --quiet' || exit 2
+test -f "$CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE" || exit 3
+printf '%s\\n' fake-token
+""")
+    auth.chmod(0o700)
+    fake = work / "curl"
+    fake.write_text(r"""#!/usr/bin/env python3
 import os, sys, time
 from pathlib import Path
-uri, destination = sys.argv[-2:]
-assert "--do-not-decompress" in sys.argv and destination == "-"
-name = Path(uri).name
+from urllib.parse import parse_qs, unquote, urlsplit
+
+url = urlsplit(sys.argv[-1])
+query = parse_qs(url.query)
+assert query.get("alt") == ["media"]
+assert "Accept-Encoding: gzip" in sys.argv and "--compressed" not in sys.argv
+assert sys.stdin.read() == "Authorization: Bearer fake-token\n"
+name = Path(unquote(url.path)).name
 scenario = Path.cwd().name
-payload_file = "LARGE_GZIP_PAYLOAD" if scenario == "slots" and name == "events_000000000003.gz" else "TEST_GZIP_PAYLOAD"
+if scenario in ("resume", "wrong-range", "wrong-generation", "range-ignored", "changed"):
+    payload_file = "RESUME_GZIP_PAYLOAD"
+elif scenario == "slots" and name == "events_000000000003.gz":
+    payload_file = "LARGE_GZIP_PAYLOAD"
+else:
+    payload_file = "TEST_GZIP_PAYLOAD"
 payload = Path(os.environ[payload_file]).read_bytes()
 if scenario == "gunzip":
     payload = payload[:-8]
-sys.stdout.buffer.write(payload)
+start = int(sys.argv[sys.argv.index("--range") + 1][:-1]) if "--range" in sys.argv else 0
+if start:
+    assert query.get("ifGenerationMatch") == ["1234"]
+if scenario in ("resume", "wrong-range", "wrong-generation", "range-ignored", "changed"):
+    with Path("requests").open("a") as requests:
+        print(start, file=requests)
+if scenario == "changed" and start:
+    sys.stdout.buffer.write(b"HTTP/2 412 \r\nContent-Length: 0\r\n\r\n")
+    sys.exit(0)
+status = 206 if start and scenario != "range-ignored" else 200
+generation = 4321 if scenario == "wrong-generation" and start else 1234
+headers = f"HTTP/2 {status} \r\nx-goog-generation: {generation}\r\nContent-Length: {len(payload) - start}\r\n"
+if start:
+    range_start = start + (scenario == "wrong-range")
+    headers += f"Content-Range: bytes {range_start}-{len(payload) - 1}/{len(payload)}\r\n"
+sys.stdout.buffer.write((headers + "\r\n").encode())
+if scenario in ("resume", "wrong-range", "wrong-generation", "range-ignored", "changed") and start == 0:
+    sys.stdout.buffer.write(payload[:256003])
+    sys.exit(18)
+if scenario == "resume" and start == 256003:
+    sys.stdout.buffer.write(payload[start:400007])
+    sys.exit(0)  # A short stream can look like clean EOF to the caller.
+sys.stdout.buffer.write(payload[start:])
 sys.stdout.buffer.flush()
 if scenario == "download":
     # The gzip payload is valid, but the downloader still reports failure.
-    sys.exit(1)
+    sys.exit(56)
 if scenario == "slots":
     Path(name + ".started").touch()
     for _ in range(1500):
@@ -142,16 +190,30 @@ if scenario == "slots":
     fake.chmod(0o700)
     stream_slots = 20
     names = [f"events_{i:012d}.gz" for i in range(2, stream_slots + 4)]
-    env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", COLONY_GCP_CREDENTIAL=str(fake),
-               TEST_GZIP_PAYLOAD=str(payload), LARGE_GZIP_PAYLOAD=str(large_payload), TMPDIR=str(work))
-    for stage, error in (("download", "gcloud download failed"), ("gunzip", "Truncated gzip stream")):
+    env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", COLONY_GCP_CREDENTIAL=str(auth),
+               TEST_GZIP_PAYLOAD=str(payload), LARGE_GZIP_PAYLOAD=str(large_payload),
+               RESUME_GZIP_PAYLOAD=str(resume_payload), TMPDIR=str(work))
+
+    for stage, expected_error in (("download", "GCS curl exit 56"), ("gunzip", "Truncated gzip stream"),
+                                  ("resume", None), ("wrong-range", "Unexpected GCS Content-Range"),
+                                  ("wrong-generation", "GCS generation changed"),
+                                  ("range-ignored", "Unexpected GCS HTTP 200"),
+                                  ("changed", "Unexpected GCS HTTP 412")):
         case = work / stage
         case.mkdir()
-        failed = subprocess.run([APP, "colony", "2026-12-08", names[0]], cwd=case, env=env,
+        result = subprocess.run([APP, "colony", "2026-12-08", names[0]], cwd=case, env=env,
                                 capture_output=True, text=True, timeout=15)
-        assert failed.returncode != 0 and error in failed.stderr, failed.stderr
-        assert not next(case.glob("merged-*.txt")).read_text()
-        assert "total_s=" not in failed.stdout
+        merged = next(case.glob("merged-*.txt")).read_text()
+        if expected_error is None:
+            assert result.returncode == 0, result.stderr + result.stdout
+            assert (case / "requests").read_text().split() == ["0", "256003", "400007"]
+            assert batches(result.stdout) == batches(resume_reference)
+            assert "gcs_retry " in result.stdout and merged.count("merged\t") == 1
+        else:
+            assert result.returncode != 0 and expected_error in result.stderr, result.stderr
+            assert not merged and "total_s=" not in result.stdout
+            if (case / "requests").exists():
+                assert (case / "requests").read_text().split() == ["0", "256003"]
         assert not list(work.rglob("*.jsonl"))
 
     case = work / "slots"
@@ -211,4 +273,4 @@ if scenario == "slots":
         intervals = [(s["stream_start_offset_s"], s["merge_done_offset_s"]) for s in stages.values()]
         assert max(sum(begin <= t < finish for begin, finish in intervals) for t, _ in intervals) == stream_slots
 
-print("Passed 20 concurrent streams, conversion before EOF, stream failures, 16 MiB merges and whole 210 MiB batches.")
+print("Passed 20 concurrent streams, range recovery, rejected resumes, stream failures, 16 MiB merges and whole 210 MiB batches.")

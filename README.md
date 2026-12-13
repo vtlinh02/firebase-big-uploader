@@ -4,7 +4,7 @@ Chương trình C++20 cho Linux/EC2 xử lý danh sách shard Firebase của cù
 
 ## Build và chạy
 
-Cần GCC với libstdc++ hỗ trợ `<experimental/simd>`, GNU Make, thư viện phát triển Zstandard và zlib. Trên Ubuntu 24.04 có thể cài bằng `sudo apt install g++ make libzstd-dev zlib1g-dev`. Chế độ GCS cần Google Cloud CLI trong PATH.
+Cần GCC với libstdc++ hỗ trợ `<experimental/simd>`, GNU Make, thư viện phát triển Zstandard và zlib. Trên Ubuntu 24.04 có thể cài bằng `sudo apt install g++ make libzstd-dev zlib1g-dev curl`. Chế độ GCS cần `gcloud` và `curl` trong PATH.
 
 ```sh
 make -j4
@@ -19,11 +19,13 @@ Ví dụ trên dùng Bash để mở rộng dãy tên shard từ 002 đến 013.
 ./build/firebase-big-uploader colony --local-gz /data/events_000000000004.gz
 ```
 
-Cấu hình game trong `games.h`. Với Colony, đặt service-account JSON tại `credentials/colony.json` tính từ thư mục chạy, hoặc đặt biến `COLONY_GCP_CREDENTIAL` thành đường dẫn tuyệt đối. Service account cần quyền đọc object nguồn. Với mỗi shard GCS, `gcloud storage cp --do-not-decompress` truyền byte nén qua pipe cho worker C++. Archive truyền qua `--local-gz` được giữ lại.
+Cấu hình game trong `games.h`. Với Colony, đặt service-account JSON tại `credentials/colony.json` tính từ thư mục chạy, hoặc đặt biến `COLONY_GCP_CREDENTIAL` thành đường dẫn tuyệt đối. Service account cần quyền đọc object nguồn. Chương trình lấy access token dùng chung từ `gcloud auth print-access-token`. Mỗi worker dùng `curl` gọi GCS JSON API để đọc byte nén qua pipe. Archive truyền qua `--local-gz` được giữ lại.
 
 ## Xử lý
 
-Pool dùng chung có tối đa 20 thread. Mỗi thread đọc byte nén từ `gcloud` hoặc từ archive local. zlib giải nén thẳng vào buffer JSONL của worker theo khối tối đa 1 MiB. Worker quét và convert tại chỗ. Sau khi shard hoàn tất, thread nhận shard kế tiếp.
+Pool dùng chung có tối đa 20 thread. Mỗi thread đọc byte nén từ GCS hoặc từ archive local. zlib giải nén thẳng vào buffer JSONL của worker theo khối tối đa 1 MiB. Worker quét và convert tại chỗ. Sau khi shard hoàn tất, thread nhận shard kế tiếp.
+
+Khi kết nối GCS bị gián đoạn, worker giữ trạng thái zlib và gửi tiếp `Range` từ số byte nén đã nhận. Worker kiểm tra `generation` và `Content-Range` trước khi đọc phần tiếp theo. Mỗi shard có tối đa bốn lần thử lại, với thời gian chờ 1, 2, 4 và 8 giây. Log `gcs_retry` ghi offset byte nén và nguyên nhân. Cơ chế này hoạt động trong cùng một lần chạy.
 
 Mỗi worker quét dấu xuống dòng bằng SIMD và giữ phần dòng dở sang lượt đọc sau. Mỗi worker có parser simdjson, formatter và 50 partition local riêng. ID được hash bằng FNV-1a 64-bit trên các byte UTF-8 rồi lấy modulo 50. ID thiếu, rỗng hoặc không phải chuỗi đi vào partition 0. Dòng convert lỗi được bỏ qua và đếm trong `failed`. Worker chỉ xử lý dòng cuối thiếu dấu xuống dòng, merge phần còn lại và ghi marker sau khi zlib đã kiểm tra trailer gzip và nguồn dữ liệu kết thúc thành công. Nếu tải, giải nén hoặc xử lý gặp lỗi, chương trình dừng nhận shard mới, đợi các shard đang chạy kết thúc và trả lỗi.
 
