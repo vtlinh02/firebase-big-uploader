@@ -23,7 +23,7 @@ Cấu hình game trong `games.h`. Với Colony, đặt service-account JSON tạ
 
 ## Xử lý
 
-Mỗi worker đọc một đoạn mmap có ranh giới trùng đầu dòng, quét dấu xuống dòng bằng SIMD theo khối 1 MiB và gợi ý kernel đọc trước khối kế tiếp. Worker dùng `MADV_DONTNEED` cho các trang đã xử lý của khối trước và giữ phần dòng đang đọc đến khi convert xong. Mỗi worker có parser simdjson, formatter và 40 partition local riêng. ID được hash bằng FNV-1a 64-bit trên các byte UTF-8 rồi lấy modulo 40. ID thiếu, rỗng hoặc không phải chuỗi đi vào partition 0. Dòng convert lỗi được bỏ qua và đếm trong `failed`.
+Mỗi worker đọc một đoạn mmap có ranh giới trùng đầu dòng, quét dấu xuống dòng bằng SIMD theo khối 1 MiB và gợi ý kernel đọc trước khối kế tiếp. Sau mỗi 5 khối và ở cuối đoạn được giao, worker dùng `MADV_DONTNEED` cho các trang đã xử lý. Trong lúc quét, worker giữ các trang của khối hiện tại và phần dòng đang đọc dở. Mỗi worker có parser simdjson, formatter và 40 partition local riêng. ID được hash bằng FNV-1a 64-bit trên các byte UTF-8 rồi lấy modulo 40. ID thiếu, rỗng hoặc không phải chuỗi đi vào partition 0. Dòng convert lỗi được bỏ qua và đếm trong `failed`.
 
 Sau mỗi 10 MiB JSONL đã quét trong đoạn được giao, worker merge toàn bộ event hoàn chỉnh trong các partition local vào các partition global tương ứng. Dòng vắt qua mốc merge được xử lý khi tìm thấy điểm kết thúc. Khi hết đoạn được giao, worker merge cả phần còn dư trước khi báo hoàn tất. Mỗi partition global có một mutex. Worker chuyển quyền sở hữu buffer khi batch global đang rỗng và append nguyên buffer local vào batch đang có dữ liệu. Thứ tự event giữa các worker phụ thuộc lịch chạy.
 

@@ -26,6 +26,7 @@
 namespace {
 constexpr size_t PartitionCount = 40;
 constexpr size_t BlockBytes = 1024 * 1024;
+constexpr size_t DiscardInputBytes = 5 * BlockBytes;
 constexpr size_t LocalMergeInputBytes = 10 * BlockBytes;
 constexpr size_t BatchBytes = 100 * 1024 * 1024;
 
@@ -112,32 +113,35 @@ Worker convert(const char *data, size_t start, size_t end, int account, Merge me
     size_t discardFrom = start + (osPage - start % osPage) % osPage;
     while (start < end) {
         size_t blockEnd = start + std::min(end - start, BlockBytes);
-        if (blockEnd < end) {
+        const bool atEnd = blockEnd == end;
+        const size_t scannedBytes = blockEnd - rangeStart;
+        if (!atEnd) {
             size_t aligned = blockEnd - blockEnd % osPage;
             size_t nextEnd = blockEnd + std::min(end - blockEnd, BlockBytes);
             // Advisory read-ahead. mmap on demand also works if the kernel declines the hint.
             madvise(const_cast<char *>(data + aligned), nextEnd - aligned, MADV_WILLNEED);
         }
         scanNewlines(data, start, blockEnd, convertRow);
-        if (blockEnd == end && rowStart < end) convertRow(end);
+        if (atEnd && rowStart < end) convertRow(end);
         for (const auto &[partition, row] : formatted) {
             auto &local = result.local[partition];
             local.bytes.append(row);
             ++local.rows;
         }
         formatted.clear();
-        if (blockEnd == end || (blockEnd - rangeStart) % LocalMergeInputBytes == 0) {
+        if (atEnd || scannedBytes % LocalMergeInputBytes == 0) {
             merge(result.local);
         }
-        // Keep the current block until the next one finishes. A row spanning
-        // more than two blocks still needs its input back to rowStart.
-        size_t consumed = blockEnd == end ? end : std::min(start, rowStart);
-        size_t discardEnd = consumed - consumed % osPage;
-        if (discardEnd > discardFrom) {
-            if (madvise(const_cast<char *>(data + discardFrom), discardEnd - discardFrom,
-                        MADV_DONTNEED) != 0)
-                throw std::system_error(errno, std::generic_category(), "madvise(MADV_DONTNEED)");
-            discardFrom = discardEnd;
+        if (atEnd || scannedBytes % DiscardInputBytes == 0) {
+            // Keep the current block and the start of any unfinished row until they are safe to discard.
+            size_t consumed = atEnd ? end : std::min(start, rowStart);
+            size_t discardEnd = consumed - consumed % osPage;
+            if (discardEnd > discardFrom) {
+                if (madvise(const_cast<char *>(data + discardFrom), discardEnd - discardFrom,
+                            MADV_DONTNEED) != 0)
+                    throw std::system_error(errno, std::generic_category(), "madvise(MADV_DONTNEED)");
+                discardFrom = discardEnd;
+            }
         }
         start = blockEnd;
     }
