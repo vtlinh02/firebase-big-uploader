@@ -167,21 +167,26 @@ struct UploadSink {
     }
 };
 
-void compressAndUpload(Batch batch, size_t id, size_t sequence, UploadSink &sink) {
-    size_t bound = ZSTD_compressBound(batch.bytes.size());
+void compressAndUpload(Batch batch, size_t id, size_t sequence, UploadSink &sink,
+                       std::unique_lock<std::mutex> partitionLock = {}) {
+    const size_t rawBytes = batch.bytes.size();
+    size_t bound = ZSTD_compressBound(rawBytes);
     auto dest = std::make_unique_for_overwrite<char[]>(bound);
-    size_t size = ZSTD_compress(dest.get(), bound, batch.bytes.data(), batch.bytes.size(), 9);
+    size_t size = ZSTD_compress(dest.get(), bound, batch.bytes.data(), rawBytes, 9);
     if (ZSTD_isError(size)) throw std::runtime_error(ZSTD_getErrorName(size));
-    sink.uploadToS3(id, sequence, batch.rows, batch.bytes.size(), {dest.get(), size});
+    if (partitionLock.owns_lock()) partitionLock.unlock();
+    std::string{}.swap(batch.bytes);
+    sink.uploadToS3(id, sequence, batch.rows, rawBytes, {dest.get(), size});
 }
 
 double mergeLocal(Batch &local, GlobalPartition &global, size_t id, UploadSink &sink) {
     if (local.rows == 0) return 0;
     Batch sealed;
     size_t sequence;
+    std::unique_lock lock(global.mutex, std::defer_lock);
     {
         auto incoming = std::exchange(local, Batch{});
-        std::lock_guard lock(global.mutex);
+        lock.lock();
         auto &open = global.open;
         if (open.rows == 0) {
             open = std::move(incoming);
@@ -194,7 +199,7 @@ double mergeLocal(Batch &local, GlobalPartition &global, size_t id, UploadSink &
         sequence = ++global.batches;
     }
     const auto compressStart = Clock::now();
-    compressAndUpload(std::move(sealed), id, sequence, sink);
+    compressAndUpload(std::move(sealed), id, sequence, sink, std::move(lock));
     return elapsed(compressStart);
 }
 

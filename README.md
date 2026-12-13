@@ -27,7 +27,7 @@ Mỗi worker đọc một đoạn mmap có ranh giới trùng đầu dòng, qué
 
 Sau mỗi 10 MiB JSONL đã quét trong đoạn được giao, worker merge toàn bộ event hoàn chỉnh trong các partition local vào các partition global tương ứng. Dòng vắt qua mốc merge được xử lý khi tìm thấy điểm kết thúc. Khi hết đoạn được giao, worker merge cả phần còn dư trước khi báo hoàn tất. Mỗi partition global có một mutex. Worker chuyển quyền sở hữu buffer khi batch global đang rỗng và append nguyên buffer local vào batch đang có dữ liệu. Thứ tự event giữa các worker phụ thuộc lịch chạy.
 
-Sau khi nhận cả buffer local, nếu batch global có ít nhất 100 MiB dữ liệu thô, worker tách nguyên batch ra, nhả mutex, nén Zstd mức 9 và gọi `uploadToS3()` mô phỏng. Kích thước batch có thể vượt 100 MiB vì worker giữ nguyên buffer vừa append. Buffer thô và buffer nén được giải phóng khi hàm xử lý batch kết thúc. Sau khi tất cả các file hoàn tất, chương trình nén các batch còn lại, rồi đối chiếu số event trong các batch với số dòng convert thành công.
+Sau khi nhận cả buffer local, nếu batch global có ít nhất 100 MiB dữ liệu thô, worker tách nguyên batch ra và nén Zstd mức 9 trong khi giữ mutex của partition đó. Kích thước batch có thể vượt 100 MiB vì worker giữ nguyên buffer vừa append. Khi nén thành công, worker nhả mutex, giải phóng buffer thô và gọi `uploadToS3()` mô phỏng. Buffer nén được giải phóng khi hàm upload trả về. Sau khi tất cả các file hoàn tất, chương trình nén các batch còn lại, rồi đối chiếu số event trong các batch với số dòng convert thành công.
 
 ## Log và số đo
 
