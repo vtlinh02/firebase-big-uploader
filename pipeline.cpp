@@ -1,4 +1,5 @@
 #include "pipeline.h"
+#include "failure_log.h"
 #include "FirebaseReformat.h"
 #include <zlib.h>
 #include <zstd.h>
@@ -24,7 +25,6 @@
 #include <unistd.h>
 
 namespace {
-constexpr size_t PartitionCount = 50;
 constexpr size_t BlockBytes = 1024 * 1024;
 constexpr size_t LocalMergeInputBytes = 16 * BlockBytes;
 constexpr size_t BatchBytes = 210 * 1024 * 1024;
@@ -33,6 +33,7 @@ constexpr size_t CompressionQueueBatches = 16;
 
 class GzipInput {
     const ReadBytes &readBytes;
+    ShardProgress &progress;
     z_stream decoder{};
     std::array<Bytef, 64 * 1024> compressed;
     bool inputEnded = false;
@@ -41,7 +42,9 @@ class GzipInput {
 
     void refill() {
         const auto start = Clock::now();
+        progress.stage = "read_gzip";
         const size_t count = readBytes(compressed.data(), compressed.size());
+        progress.stage = "gzip_decode";
         readSeconds += elapsed(start);
         inputEnded = count == 0;
         decoder.next_in = compressed.data();
@@ -52,7 +55,7 @@ public:
     double readSeconds = 0;
     double inflateSeconds = 0;
 
-    explicit GzipInput(const ReadBytes &readBytes) : readBytes(readBytes) {
+    GzipInput(const ReadBytes &readBytes, ShardProgress &progress) : readBytes(readBytes), progress(progress) {
         // Add 16 to the window size to require the gzip header and trailer.
         const int status = inflateInit2(&decoder, MAX_WBITS + 16);
         if (status != Z_OK) throw std::runtime_error(std::string("gzip init: ") + zError(status));
@@ -60,7 +63,8 @@ public:
     ~GzipInput() { inflateEnd(&decoder); }
     GzipInput(const GzipInput &) = delete;
 
-    size_t read(char *output, uInt capacity) {
+    size_t read(char *output, uInt capacity) try {
+        progress.stage = "gzip_decode";
         decoder.next_out = reinterpret_cast<Bytef *>(output);
         decoder.avail_out = capacity;
         for (;;) {
@@ -92,6 +96,9 @@ public:
             }
             if (decoder.avail_out < capacity) return capacity - decoder.avail_out;
         }
+    } catch (...) {
+        progress.compressedConsumed = progress.compressedReceived - decoder.avail_in;
+        throw;
     }
 };
 
@@ -253,15 +260,16 @@ struct CompressionStats {
     }
 };
 
-void compressBatch(BatchJob job, CompressionStats &stats) {
+void compressBatch(BatchJob job, CompressionStats &stats, const UploadBatch &upload) {
     const size_t rawBytes = job.bytes.size();
     const size_t bound = ZSTD_compressBound(rawBytes);
     auto dest = std::make_unique_for_overwrite<char[]>(bound);
     const size_t size = ZSTD_compress(dest.get(), bound, job.bytes.data(), rawBytes, 9);
     if (ZSTD_isError(size)) throw std::runtime_error(ZSTD_getErrorName(size));
     std::string{}.swap(job.bytes);
-    dest.reset();
+    if (!upload) dest.reset();
     stats.record(job, rawBytes, size);
+    if (upload) upload(job.partition, std::move(dest), size);
 }
 
 void mergeLocal(Batch &local, GlobalPartition &global, size_t id, ThreadPool<BatchJob> &compression) {
@@ -326,7 +334,7 @@ using GlobalPartitions = std::array<GlobalPartition, PartitionCount>;
 
 Counts processStream(const std::string &source, int account, GlobalPartitions &globals,
                      ThreadPool<BatchJob> &compression, MergedLog &log, Clock::time_point runStart,
-                     const StreamSource &stream) {
+                     const StreamSource &stream, ShardProgress &progress) {
     const auto started = Clock::now();
     Clock::time_point firstRow{}, eof;
     Counts total;
@@ -359,10 +367,13 @@ Counts processStream(const std::string &source, int account, GlobalPartitions &g
         mergeSeconds += elapsed(mergeStart);
     };
 
-    stream(source, [&](const ReadBytes &readBytes) {
-        GzipInput gzip(readBytes);
+    progress.stage = "read_gzip";
+    stream(source, progress, [&](const ReadBytes &readBytes) {
+        progress.stage = "gzip_decode";
+        GzipInput gzip(readBytes, progress);
         for (;;) {
             const size_t bytes = gzip.read(input.get(), std::min(BlockBytes, LocalMergeInputBytes - scanned));
+            progress.stage = "process_shard";
             if (bytes == 0) break;
 
             const auto converting = Clock::now();
@@ -429,20 +440,30 @@ void reportMemory(const char *stage) {
 }
 
 void processShards(const std::vector<std::string> &shards, int account, Clock::time_point start,
-                   const StreamSource &stream) {
+                   const StreamSource &stream, FailureLog &failures, const UploadBatch &upload) {
     GlobalPartitions globals;
     CompressionStats stats{start};
-    ThreadPool<BatchJob> compression(16, [&](BatchJob job) { compressBatch(std::move(job), stats); },
+    ThreadPool<BatchJob> compression(16, [&](BatchJob job) { compressBatch(std::move(job), stats, upload); },
                                      CompressionQueueBatches);
     MergedLog log;
+    failures.mergedLog = log.path;
     Counts total;
     std::mutex totalMutex;
 
     constexpr size_t streamThreads = 20;
     ThreadPool<const std::string *> workers(std::min(streamThreads, shards.size()), [&](const std::string *source) {
-        const auto counts = processStream(*source, account, globals, compression, log, start, stream);
-        std::lock_guard lock(totalMutex);
-        total += counts;
+        ShardProgress progress;
+        try {
+            const auto counts = processStream(*source, account, globals, compression, log, start, stream, progress);
+            std::lock_guard lock(totalMutex);
+            total += counts;
+        } catch (const std::exception &e) {
+            failures.record(e.what(), *source, &progress);
+            throw;
+        } catch (...) {
+            failures.record("Unknown shard error", *source, &progress);
+            throw;
+        }
     });
     for (const auto &source : shards) workers.submit(&source);
     workers.finish();

@@ -1,5 +1,7 @@
 #include "gcs.h"
+#include <simdjson.h>
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -156,28 +158,42 @@ std::optional<Response> readResponse(ChildOutput &child) {
     }
 }
 
-std::string mediaUrl(std::string_view source) {
-    const auto slash = source.find('/', 5);
-    const auto bucket = source.substr(5, slash - 5);
-    std::string url = "https://storage.googleapis.com/storage/v1/b/" + std::string(bucket) + "/o/";
+std::string escapeUrl(std::string_view value) {
+    std::string encoded;
     constexpr std::string_view unreserved = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
     constexpr char hex[] = "0123456789ABCDEF";
-    for (unsigned char c : source.substr(slash + 1)) {
+    for (unsigned char c : value) {
         if (unreserved.find(c) != std::string_view::npos) {
-            url += static_cast<char>(c);
+            encoded += static_cast<char>(c);
         } else {
-            url += '%';
-            url += hex[c >> 4];
-            url += hex[c & 15];
+            encoded += '%';
+            encoded += hex[c >> 4];
+            encoded += hex[c & 15];
         }
     }
-    return url + "?alt=media";
+    return encoded;
+}
+
+std::string mediaUrl(std::string_view source) {
+    const auto slash = source.find('/', 5);
+    return "https://storage.googleapis.com/storage/v1/b/" + std::string(source.substr(5, slash - 5)) +
+        "/o/" + escapeUrl(source.substr(slash + 1)) + "?alt=media";
+}
+
+std::vector<std::string> curlArgs() {
+    return {"curl", "--disable", "--silent", "--show-error", "--no-buffer", "--include",
+        "--suppress-connect-headers", "--connect-timeout", "10", "--speed-limit", "1",
+        "--speed-time", "30", "--header", "@-"};
 }
 
 bool retryableCurl(int status) {
     // Resolve, connect, HTTP/2, partial file, timeout, TLS handshake, empty reply and socket errors.
     return status == 5 || status == 6 || status == 7 || status == 16 || status == 18 ||
            status == 28 || status == 35 || status == 52 || status == 55 || status == 56 || status == 92;
+}
+
+bool retryableHttp(int status) {
+    return status == 401 || status == 408 || status == 429 || status >= 500;
 }
 } // namespace
 
@@ -194,12 +210,77 @@ std::string GcsClient::token(const std::string &rejected) {
     return accessToken;
 }
 
-void GcsClient::stream(const std::string &source, const StreamConsumer &consume) {
+std::vector<std::string> GcsClient::listShards(const std::string &bucket, const std::string &prefix) {
+    const auto start = Clock::now();
+    const auto url = "https://storage.googleapis.com/storage/v1/b/" + bucket +
+        "/o?maxResults=1000&fields=nextPageToken%2Citems%28name%29&prefix=" + escapeUrl(prefix + "events_");
+    std::vector<std::string> shards;
+    std::string pageToken;
+    size_t pages = 0;
+    simdjson::dom::parser parser;
+    do {
+        std::string body, rejectedToken;
+        const auto pageUrl = pageToken.empty() ? url : url + "&pageToken=" + escapeUrl(pageToken);
+        for (unsigned retries = 0;; ++retries) {
+            const auto bearer = token(rejectedToken);
+            auto args = curlArgs();
+            args.insert(args.end(), {"--max-time", "40", pageUrl});
+            ChildOutput request(std::move(args), "Authorization: Bearer " + bearer + "\n");
+            const auto response = readResponse(request);
+            const int http = response ? response->status : 0;
+            body.clear();
+            std::array<char, 8192> buffer;
+            while (const auto bytes = request.read(buffer.data(), buffer.size())) {
+                if (body.size() + bytes > 8 * 1024 * 1024)
+                    throw std::runtime_error("GCS listing response exceeds 8 MiB");
+                body.append(buffer.data(), bytes);
+            }
+            const int status = request.waitForCurl();
+            if (http == 200 && status == 0) break;
+            const auto error = "GCS list failed for " + bucket + "/" + prefix + " (HTTP " +
+                std::to_string(http) + ", curl exit " + std::to_string(status) + ")";
+            if (retries == 4 || (!retryableHttp(http) && !retryableCurl(status)))
+                throw std::runtime_error(error);
+            if (http == 401) rejectedToken = bearer;
+            std::this_thread::sleep_for(std::chrono::seconds(1U << retries));
+        }
+        const simdjson::dom::element page = parser.parse(body);
+        auto items = page["items"];
+        if (items.error() != simdjson::NO_SUCH_FIELD) {
+            const simdjson::dom::array objects = items.get_array();
+            for (const auto object : objects) {
+                const std::string_view name = object["name"].get_string();
+                if (!name.starts_with(prefix)) throw std::runtime_error("GCS returned an object outside the prefix");
+                const auto file = name.substr(prefix.size());
+                if (file.size() == 22 && file.starts_with("events_") && file.ends_with(".gz") &&
+                    file.substr(7, 12).find_first_not_of("0123456789") == std::string_view::npos)
+                    shards.push_back("gs://" + bucket + "/" + std::string(name));
+            }
+        }
+        const auto next = page["nextPageToken"];
+        const std::string_view tokenValue = next.error() == simdjson::NO_SUCH_FIELD ?
+            std::string_view{} : next.get_string().value();
+        if (!tokenValue.empty() && tokenValue == pageToken)
+            throw std::runtime_error("GCS repeated the listing page token");
+        pageToken = tokenValue;
+        ++pages;
+    } while (!pageToken.empty());
+    std::sort(shards.begin(), shards.end());
+    if (std::adjacent_find(shards.begin(), shards.end()) != shards.end())
+        throw std::runtime_error("Duplicate shard in GCS listing");
+    std::cout << "gcs_list_pages=" << pages << " gcs_list_shards=" << shards.size()
+              << " gcs_list_s=" << elapsed(start) << '\n';
+    return shards;
+}
+
+void GcsClient::stream(const std::string &source, ShardProgress &progress, const StreamConsumer &consume) {
     const auto url = mediaUrl(source);
     std::optional<ChildOutput> request;
-    std::string generation, rejectedToken;
-    uint64_t received = 0, size = 0;
-    unsigned retries = 0;
+    auto &received = progress.compressedReceived;
+    auto &generation = progress.generation;
+    auto &retries = progress.retries;
+    uint64_t size = 0;
+    std::string rejectedToken;
     bool done = false;
 
     auto retry = [&](const std::string &reason) {
@@ -220,10 +301,8 @@ void GcsClient::stream(const std::string &source, const StreamConsumer &consume)
                 rejectedToken.clear();
                 auto target = url;
                 if (!generation.empty()) target += "&ifGenerationMatch=" + generation;
-                std::vector<std::string> args{"curl", "--disable", "--silent", "--show-error", "--no-buffer",
-                    "--include", "--suppress-connect-headers", "--connect-timeout", "10",
-                    "--speed-limit", "1", "--speed-time", "30",
-                    "--header", "@-", "--header", "Accept-Encoding: gzip"};
+                auto args = curlArgs();
+                args.insert(args.end(), {"--header", "Accept-Encoding: gzip"});
                 if (received) {
                     args.push_back("--range");
                     args.push_back(std::to_string(received) + "-");
@@ -239,7 +318,7 @@ void GcsClient::stream(const std::string &source, const StreamConsumer &consume)
                     continue;
                 }
                 const auto status = response->status;
-                if (status == 401 || status == 408 || status == 429 || status >= 500) {
+                if (retryableHttp(status)) {
                     if (status == 401) rejectedToken = bearer;
                     retry("HTTP " + std::to_string(status));
                     continue;
@@ -252,6 +331,7 @@ void GcsClient::stream(const std::string &source, const StreamConsumer &consume)
                 if (generation.empty()) {
                     generation = response->generation;
                     size = number(response->length, "Content-Length");
+                    progress.compressedSize = size;
                 } else if (generation != response->generation) {
                     throw std::runtime_error("GCS generation changed: " + source);
                 }

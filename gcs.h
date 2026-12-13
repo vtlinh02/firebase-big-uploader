@@ -11,5 +11,6 @@ class GcsClient {
     std::string token(const std::string &rejected = {});
 
 public:
-    void stream(const std::string &source, const StreamConsumer &consume);
+    std::vector<std::string> listShards(const std::string &bucket, const std::string &prefix);
+    void stream(const std::string &source, ShardProgress &progress, const StreamConsumer &consume);
 };

@@ -132,15 +132,31 @@ printf '%s\\n' fake-token
     auth.chmod(0o700)
     fake = work / "curl"
     fake.write_text(r"""#!/usr/bin/env python3
-import os, sys, time
+import json, os, sys, time
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 url = urlsplit(sys.argv[-1])
 query = parse_qs(url.query)
+assert sys.stdin.read() == "Authorization: Bearer fake-token\n"
+if "prefix" in query:
+    prefix, = query["prefix"]
+    if prefix.startswith("2026-12-08/"):
+        items = {
+            "": {"nextPageToken": "p=2+", "items": [{"name": prefix + "000000000004.gz"}]},
+            "p=2+": {"nextPageToken": "p3"},
+            "p3": {"items": [{"name": prefix + "000000000002.gz"},
+                             {"name": prefix + "archive/000000000012.gz"},
+                             {"name": prefix + "invalid.gz"}]},
+        }
+        result = items[query.get("pageToken", [""])[0]]
+    else:
+        result = {}
+    body = json.dumps(result).encode()
+    sys.stdout.buffer.write(f"HTTP/2 200 \r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+    sys.exit(0)
 assert query.get("alt") == ["media"]
 assert "Accept-Encoding: gzip" in sys.argv and "--compressed" not in sys.argv
-assert sys.stdin.read() == "Authorization: Bearer fake-token\n"
 name = Path(unquote(url.path)).name
 scenario = Path.cwd().name
 if scenario in ("resume", "wrong-range", "wrong-generation", "range-ignored", "changed"):
@@ -152,6 +168,8 @@ else:
 payload = Path(os.environ[payload_file]).read_bytes()
 if scenario == "gunzip":
     payload = payload[:-8]
+if scenario == "bad-crc":
+    payload = payload[:-8] + bytes([payload[-8] ^ 1]) + payload[-7:]
 start = int(sys.argv[sys.argv.index("--range") + 1][:-1]) if "--range" in sys.argv else 0
 if start:
     assert query.get("ifGenerationMatch") == ["1234"]
@@ -174,6 +192,10 @@ if scenario in ("resume", "wrong-range", "wrong-generation", "range-ignored", "c
 if scenario == "resume" and start == 256003:
     sys.stdout.buffer.write(payload[start:400007])
     sys.exit(0)  # A short stream can look like clean EOF to the caller.
+if scenario == "retry-exhausted":
+    if start == 0:
+        sys.stdout.buffer.write(payload[:256003])
+    sys.exit(56)
 sys.stdout.buffer.write(payload[start:])
 sys.stdout.buffer.flush()
 if scenario == "download":
@@ -193,8 +215,30 @@ if scenario == "slots":
     env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", COLONY_GCP_CREDENTIAL=str(auth),
                TEST_GZIP_PAYLOAD=str(payload), LARGE_GZIP_PAYLOAD=str(large_payload),
                RESUME_GZIP_PAYLOAD=str(resume_payload), TMPDIR=str(work))
+    env.pop("S3_BUCKET", None)
+
+    listed = subprocess.run([APP, "colony", "2026-12-08", "--list"], cwd=work, env=env,
+                            capture_output=True, text=True, timeout=10, check=True)
+    assert "gcs_list_pages=3 gcs_list_shards=2" in listed.stdout
+    assert [Path(uri).name for uri in listed.stdout.splitlines() if uri.startswith("gs://")] == [names[0], names[2]]
+    missing_bucket = subprocess.run([APP, "colony", "2026-12-08", "--upload", names[0]], cwd=work, env=env,
+                                    capture_output=True, text=True, timeout=10)
+    assert missing_bucket.returncode != 0 and "Set S3_BUCKET in .env" in missing_bucket.stderr
+    assert "gcs_list_pages=" not in missing_bucket.stdout
+    (work / ".env").write_text('S3_BUCKET = "fixture-bucket" # test configuration\n')
+    invalid_bucket = subprocess.run([APP, "colony", "2026-12-08", "--upload", names[0]], cwd=work,
+                                    env=dict(env, S3_BUCKET="s3://fixture-bucket"),
+                                    capture_output=True, text=True, timeout=10)
+    assert invalid_bucket.returncode != 0 and "S3_BUCKET must be a bucket name" in invalid_bucket.stderr
+    for args, error in ((["2026-12-08", "--upload", names[1]], "Requested shard is missing"),
+                        (["2026-12-07"], "No matching event shards")):
+        result = subprocess.run([APP, "colony", *args], cwd=work, env=env,
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode != 0 and error in result.stderr and "s3_run=" not in result.stdout
 
     for stage, expected_error in (("download", "GCS curl exit 56"), ("gunzip", "Truncated gzip stream"),
+                                  ("bad-crc", "incorrect data check"),
+                                  ("retry-exhausted", "GCS retries exhausted"),
                                   ("resume", None), ("wrong-range", "Unexpected GCS Content-Range"),
                                   ("wrong-generation", "GCS generation changed"),
                                   ("range-ignored", "Unexpected GCS HTTP 200"),
@@ -202,19 +246,34 @@ if scenario == "slots":
         case = work / stage
         case.mkdir()
         result = subprocess.run([APP, "colony", "2026-12-08", names[0]], cwd=case, env=env,
-                                capture_output=True, text=True, timeout=15)
+                                capture_output=True, text=True, timeout=25)
         merged = next(case.glob("merged-*.txt")).read_text()
         if expected_error is None:
             assert result.returncode == 0, result.stderr + result.stdout
             assert (case / "requests").read_text().split() == ["0", "256003", "400007"]
             assert batches(result.stdout) == batches(resume_reference)
             assert "gcs_retry " in result.stdout and merged.count("merged\t") == 1
+            assert not list(case.glob("failed-*.jsonl"))
         else:
             assert result.returncode != 0 and expected_error in result.stderr, result.stderr
             assert not merged and "total_s=" not in result.stdout
+            failure_log, = case.glob("failed-*.jsonl")
+            shard_error, run_error = map(json.loads, failure_log.read_text().splitlines())
+            assert shard_error["source"].endswith("/" + names[0])
+            assert shard_error["merged_log"] == next(case.glob("merged-*.txt")).name
+            assert expected_error in shard_error["error"] and run_error["stage"] == "run"
+            assert shard_error["generation"] == "1234"
+            if stage == "retry-exhausted":
+                assert shard_error["stage"] == "read_gzip" and shard_error["retries"] == 4
+                assert shard_error["compressed_received_bytes"] == shard_error["compressed_consumed_bytes"] == 256003
+                assert shard_error["compressed_size_bytes"] == payload.stat().st_size
+            if stage == "bad-crc":
+                assert shard_error["stage"] == "gzip_decode" and shard_error["retries"] == 0
+                assert shard_error["compressed_received_bytes"] == payload.stat().st_size
+                assert 0 < shard_error["compressed_consumed_bytes"] <= shard_error["compressed_received_bytes"]
             if (case / "requests").exists():
                 assert (case / "requests").read_text().split() == ["0", "256003"]
-        assert not list(work.rglob("*.jsonl"))
+        assert all(path.name.startswith("failed-") for path in work.rglob("*.jsonl"))
 
     case = work / "slots"
     case.mkdir()
@@ -242,7 +301,7 @@ if scenario == "slots":
             # Compression must begin while all GCS writers are still held open.
             wait_for(lambda: re.search(r"^partition=", run_log.read_text(), re.M))
             assert not next(case.glob("merged-*.txt")).read_text()
-            assert not list(work.rglob("*.jsonl"))
+            assert not list(case.glob("*.jsonl"))
             # Out-of-order download completions each start one new download.
             release(1)
             wait_for(lambda: len(started()) >= stream_slots + 1)
@@ -273,4 +332,4 @@ if scenario == "slots":
         intervals = [(s["stream_start_offset_s"], s["merge_done_offset_s"]) for s in stages.values()]
         assert max(sum(begin <= t < finish for begin, finish in intervals) for t, _ in intervals) == stream_slots
 
-print("Passed 20 concurrent streams, range recovery, rejected resumes, stream failures, 16 MiB merges and whole 210 MiB batches.")
+print("Passed paginated listing, 20 concurrent streams, range recovery, failure logs and whole 210 MiB batches.")
