@@ -14,7 +14,7 @@ class FailureLog {
 
 public:
     // Set before the shard workers are started.
-    std::string s3Run, s3SuccessMarker, mergedLog;
+    std::string s3Run, mergedLog;
 
     void record(std::string_view error, std::string_view source = {},
                 const ShardProgress *progress = nullptr) noexcept;

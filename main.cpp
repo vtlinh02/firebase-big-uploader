@@ -11,8 +11,6 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
-#include <random>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -59,16 +57,6 @@ bool validDate(const std::string &s) {
         if (i != 4 && i != 7 && (s[i] < '0' || s[i] > '9')) return false;
     using namespace std::chrono;
     return (year(std::stoi(s.substr(0, 4))) / std::stoi(s.substr(5, 2)) / std::stoi(s.substr(8, 2))).ok();
-}
-
-std::string successMarkerKey(const std::string &accountProjectDate) {
-    std::random_device random;
-    const auto now = std::chrono::system_clock::now().time_since_epoch();
-    std::ostringstream prefix;
-    prefix << "firebase-big-uploader-runs/" << accountProjectDate << '/'
-           << std::chrono::duration_cast<std::chrono::milliseconds>(now).count()
-           << std::hex << '-' << random() << '-' << random() << "/_SUCCESS";
-    return prefix.str();
 }
 
 std::string_view trim(std::string_view text) {
@@ -172,10 +160,8 @@ int run(int argc, char **argv, FailureLog &failures) {
     if (upload) {
         const auto accountProjectDate = std::to_string(game->account) + "/" + game->dataset + "/" + argv[2];
         const auto destination = "incoming/" + accountProjectDate;
-        auto marker = successMarkerKey(accountProjectDate);
         failures.s3Run = "s3://" + bucket + "/" + destination + "/";
-        failures.s3SuccessMarker = "s3://" + bucket + "/" + marker;
-        output = std::make_unique<S3Uploads>(bucket, "eu-west-1", destination, std::move(marker));
+        output = std::make_unique<S3Uploads>(bucket, "eu-west-1", destination);
         send = [&](size_t partition, std::unique_ptr<char[]> bytes, size_t size) {
             output->submit(partition, std::move(bytes), size);
         };

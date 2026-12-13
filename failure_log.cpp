@@ -52,10 +52,6 @@ void FailureLog::record(std::string_view error, std::string_view source,
         out << ",\"s3_run\":";
         quote(out, s3Run);
     }
-    if (!s3SuccessMarker.empty()) {
-        out << ",\"s3_success_marker\":";
-        quote(out, s3SuccessMarker);
-    }
     out << "}\n";
     const auto line = out.str();
 

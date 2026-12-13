@@ -57,7 +57,7 @@ Queue nén chứa tối đa 16 batch đang chờ, ngoài các batch mà pool đ�
 
 Mỗi lần chạy tạo một file `merged-XXXXXX.txt` trong thư mục làm việc. Luồng xử lý mỗi shard ghi một dòng `merged<TAB>nguồn` khi tất cả worker của shard đã merge thành công. Một phần dữ liệu lúc đó có thể vẫn nằm trong các batch global đang mở. Marker thể hiện tiến độ merge trong lần chạy đó. Nếu process gặp lỗi, chương trình trả exit code khác 0.
 
-Khi có lỗi làm dừng lượt chạy, chương trình tạo `failed-XXXXXX.jsonl` trong thư mục làm việc và in đường dẫn ở `failure_log`. Lỗi theo shard ghi URI nguồn, giai đoạn, nguyên nhân, số lần retry và `compressed_received_bytes`. Với GCS, log cũng ghi `generation` và `compressed_size_bytes` nếu đã nhận metadata. Lỗi khi đọc hoặc giải nén có thêm `compressed_consumed_bytes` tại lúc phát hiện lỗi. Nếu lượt chạy có upload, `s3_run` trỏ tới prefix chứa dữ liệu và `s3_success_marker` trỏ tới marker riêng của lượt chạy. Từng bản ghi được ghi ngay khi gặp lỗi.
+Khi có lỗi làm dừng lượt chạy, chương trình tạo `failed-XXXXXX.jsonl` trong thư mục làm việc và in đường dẫn ở `failure_log`. Lỗi theo shard ghi URI nguồn, giai đoạn, nguyên nhân, số lần retry và `compressed_received_bytes`. Với GCS, log cũng ghi `generation` và `compressed_size_bytes` nếu đã nhận metadata. Lỗi khi đọc hoặc giải nén có thêm `compressed_consumed_bytes` tại lúc phát hiện lỗi. Nếu lượt chạy có upload, `s3_run` trỏ tới prefix chứa dữ liệu. Từng bản ghi được ghi ngay khi gặp lỗi.
 
 `compressed_received_bytes` là offset để tải tiếp khi còn giữ phần byte nén đứng trước offset. `compressed_consumed_bytes` cho biết zlib đã đọc tới đâu khi phát hiện lỗi. Với lỗi CRC, byte bị hỏng có thể nằm trước vị trí đó. Để kiểm tra lại riêng một shard GCS, truyền tên shard trực tiếp cho chương trình. Ví dụ:
 
@@ -80,13 +80,12 @@ Mốc thời gian tính từ đầu lượt chạy. Mỗi dòng `merged_source` 
 
 ## Đầu ra S3
 
-Bucket lấy từ `S3_BUCKET`. Region là `eu-west-1`. AWS CRT đọc credential theo chuỗi mặc định, gồm biến môi trường, AWS profile và EC2 instance role. Credential cần quyền `s3:PutObject` cho các key dữ liệu và marker.
+Bucket lấy từ `S3_BUCKET`. Region là `eu-west-1`. AWS CRT đọc credential theo chuỗi mặc định, gồm biến môi trường, AWS profile và EC2 instance role. Credential cần quyền `s3:PutObject` cho các key dữ liệu dưới `incoming/`.
 
 ```text
 s3://<bucket>/incoming/<account>/<project>/<date>/<partition-count>_<partition-index>_<random>.<epoch-ms>.zstd
-s3://<bucket>/firebase-big-uploader-runs/<account>/<project>/<date>/<run-id>/_SUCCESS
 ```
 
 Với Colony, `account` là `10012` và `project` lấy từ dataset `com.abi.colony.flow`. Tên batch dùng số partition thật của pipeline, index bắt đầu từ 0, một số ngẫu nhiên dạng thập phân và Unix timestamp tính bằng mili giây lúc đặt tên batch.
 
-Log `s3_run` ghi prefix dữ liệu và `s3_success_marker` ghi key marker ngay khi bắt đầu. Uploader chỉ ghi marker riêng của lượt sau khi S3 xác nhận mọi batch. Các lượt chạy cùng ngày dùng chung prefix `incoming`, nên một lượt lỗi có thể để lại object dữ liệu trong prefix đó.
+Log `s3_run` ghi prefix dữ liệu khi bắt đầu. Sau khi S3 xác nhận mọi batch, uploader ghi `s3_uploaded_batches` và `s3_uploaded_bytes` rồi trả mã thoát 0. Các lượt chạy cùng ngày dùng chung prefix `incoming`, nên một lượt lỗi có thể để lại object dữ liệu trong prefix đó.

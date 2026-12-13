@@ -11,7 +11,7 @@ class S3Uploads {
     std::unique_ptr<Impl> impl;
 
 public:
-    S3Uploads(const std::string &bucket, const std::string &region, std::string prefix, std::string successKey);
+    S3Uploads(const std::string &bucket, const std::string &region, std::string prefix);
     ~S3Uploads();
 
     void submit(size_t partition, std::unique_ptr<char[]> bytes, size_t size);

@@ -40,7 +40,7 @@ struct S3Uploads::Impl {
     crt::Io::ClientBootstrap bootstrap{eventLoops, resolver};
     std::unique_ptr<crt::S3::S3Client> client;
     const bool pathStyle;
-    const std::string host, bucketPath, prefix, successKey;
+    const std::string host, bucketPath, prefix;
 
     std::mutex mutex;
     std::condition_variable changed;
@@ -48,10 +48,10 @@ struct S3Uploads::Impl {
     bool stopped = false;
     std::string error;
 
-    Impl(const std::string &bucket, const std::string &region, std::string prefix, std::string successKey)
+    Impl(const std::string &bucket, const std::string &region, std::string prefix)
         : pathStyle(bucket.find('.') != std::string::npos),
           host((pathStyle ? "s3." : bucket + ".s3.") + region + ".amazonaws.com"),
-          bucketPath(pathStyle ? "/" + bucket : ""), prefix(std::move(prefix)), successKey(std::move(successKey)) {
+          bucketPath(pathStyle ? "/" + bucket : ""), prefix(std::move(prefix)) {
         if (!bootstrap) throw std::runtime_error("Cannot initialize AWS CRT networking");
         crt::Auth::CredentialsProviderChainDefaultConfig credentials;
         credentials.Bootstrap = &bootstrap;
@@ -88,11 +88,11 @@ struct S3Uploads::Impl {
         if (!error.empty()) throw std::runtime_error(error);
     }
 
-    void put(const std::string &key, std::unique_ptr<char[]> bytes, size_t size, bool marker = false) {
+    void put(const std::string &key, std::unique_ptr<char[]> bytes, size_t size) {
         auto request = std::make_shared<crt::Http::HttpRequest>();
         if (!*request || !request->SetMethod(cursor("PUT")) || !request->SetPath(cursor(bucketPath + "/" + key)) ||
             !request->AddHeader({cursor("Host"), cursor(host), AWS_HTTP_HEADER_COMPRESSION_USE_CACHE}) ||
-            !request->AddHeader({cursor("Content-Type"), cursor(marker ? "application/octet-stream" : "application/zstd"),
+            !request->AddHeader({cursor("Content-Type"), cursor("application/zstd"),
                                  AWS_HTTP_HEADER_COMPRESSION_USE_CACHE}))
             throw std::runtime_error("Cannot construct S3 PUT for " + key);
 
@@ -104,13 +104,11 @@ struct S3Uploads::Impl {
         using namespace crt::S3;
         options->SetChecksumConfig(S3ChecksumConfig{}
             .SetLocation(S3ChecksumLocation::Header).SetChecksumAlgorithm(S3ChecksumAlgorithm::Crc32c));
-        options->SetFinishCallback([this, key, size, marker](const S3MetaRequestResult &result) {
+        options->SetFinishCallback([this, key, size](const S3MetaRequestResult &result) {
             std::lock_guard lock(mutex);
             if (result.IsSuccess()) {
-                if (!marker) {
-                    ++uploaded;
-                    uploadedBytes += size;
-                }
+                ++uploaded;
+                uploadedBytes += size;
             } else if (error.empty()) {
                 error = "S3 PUT failed for " + key + " (HTTP " + std::to_string(result.responseStatus) +
                         ", " + crt::ErrorDebugString(result.errorCode) + ")";
@@ -137,10 +135,9 @@ struct S3Uploads::Impl {
     }
 };
 
-S3Uploads::S3Uploads(const std::string &bucket, const std::string &region, std::string prefix, std::string successKey)
-    : impl(std::make_unique<Impl>(bucket, region, std::move(prefix), std::move(successKey))) {
+S3Uploads::S3Uploads(const std::string &bucket, const std::string &region, std::string prefix)
+    : impl(std::make_unique<Impl>(bucket, region, std::move(prefix))) {
     std::cout << "s3_run=s3://" << bucket << "/" << impl->prefix << '/' << std::endl;
-    std::cout << "s3_success_marker=s3://" << bucket << "/" << impl->successKey << std::endl;
 }
 
 S3Uploads::~S3Uploads() = default;
@@ -150,9 +147,6 @@ void S3Uploads::submit(size_t partition, std::unique_ptr<char[]> bytes, size_t s
 }
 
 void S3Uploads::finish() {
-    impl->wait();
-    impl->check();
-    impl->put(impl->successKey, nullptr, 0, true);
     impl->wait();
     impl->check();
     std::cout << "s3_uploaded_batches=" << impl->uploaded << " s3_uploaded_bytes=" << impl->uploadedBytes << '\n';
