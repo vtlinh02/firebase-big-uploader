@@ -1,15 +1,13 @@
 #include "tracking.h"
+#include "python_helper.h"
 
 #include <array>
 #include <cerrno>
 #include <cstdio>
-#include <filesystem>
 #include <memory>
-#include <spawn.h>
 #include <stdexcept>
 #include <string_view>
 #include <sys/mman.h>
-#include <sys/wait.h>
 #include <system_error>
 #include <unistd.h>
 #include <utility>
@@ -30,25 +28,7 @@ Channel makeTrackingChannel() {
 }
 
 void runTracking(const std::string &folder, const char *mode, FILE *channel, int childFd) {
-    auto script = std::filesystem::read_symlink("/proc/self/exe").parent_path() / "tracking.py";
-    const char *args[] = {"python3", script.c_str(), mode, folder.c_str(), nullptr};
-    std::array<char *, 5> argv{};
-    for (size_t i = 0; i < argv.size(); ++i) argv[i] = const_cast<char *>(args[i]);
-
-    posix_spawn_file_actions_t actions;
-    int error = posix_spawn_file_actions_init(&actions);
-    pid_t pid;
-    if (!error) {
-        error = posix_spawn_file_actions_adddup2(&actions, fileno(channel), childFd);
-        if (!error) error = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
-        posix_spawn_file_actions_destroy(&actions);
-    }
-    if (error) throw std::system_error(error, std::generic_category(), "launch DynamoDB tracking helper");
-    int status;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno != EINTR) throw std::system_error(errno, std::generic_category(), "wait for tracking helper");
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    if (runPythonHelper("tracking.py", {mode, folder.c_str()}, fileno(channel), childFd) != 0)
         throw std::runtime_error(std::string("DynamoDB tracking ") + mode + " failed for " + folder);
 }
 

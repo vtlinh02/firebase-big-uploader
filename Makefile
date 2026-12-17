@@ -17,10 +17,10 @@ build/%.o: %.cpp | build
 build/simdjson.o: deps/simdjson/simdjson.cpp | build
 	$(CXX) $(FLAGS) -c $< -o $@
 
-build/tracking.py: tracking.py | build
+build/%.py: %.py | build
 	cp $< $@
 
-build/firebase-big-uploader: build/main.o build/gcs.o build/s3.o build/tracking.o build/pipeline.o build/failure_log.o build/FirebaseReformat.o build/simdjson.o | build/tracking.py
+build/firebase-big-uploader: build/main.o build/gcs.o build/s3.o build/tracking.o build/pipeline.o build/failure_log.o build/FirebaseReformat.o build/simdjson.o | build/tracking.py build/export_bigquery.py
 	$(CXX) $(LDFLAGS) -pthread $^ $(ZSTD_LIB) -lz $(AWS_CRT_LIBS) -o $@
 
 -include build/*.d

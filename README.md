@@ -28,7 +28,7 @@ source .venv/bin/activate
 python3 -m pip install -r requirements.txt
 ```
 
-Mỗi dòng trong `games.h` cấu hình một game theo thứ tự `account`, `dataset`, `bucket` GCS, `creds_path`, `startDate`, `endDate`. Đặt service-account JSON trong `credentials/` và tính đường dẫn tương đối từ thư mục chạy. Comment các dòng game cần bỏ qua, sau đó build lại.
+Mỗi dòng trong `games.h` cấu hình một game theo thứ tự `account`, `dataset`, `project_id` BigQuery, `dataset_id` BigQuery, `creds_path`, `startDate` và `endDate`. Uploader ghép tên bucket GCS theo mẫu `export-data-buckets-<project_id>`. Đặt service-account JSON trong `credentials/` và tính đường dẫn tương đối từ thư mục chạy. Comment các dòng game cần bỏ qua, sau đó build lại.
 
 Từ thư mục `firebase-big-uploader`, chạy lịch đã cấu hình bằng lệnh sau.
 
@@ -36,7 +36,7 @@ Từ thư mục `firebase-big-uploader`, chạy lịch đã cấu hình bằng l
 ./build/firebase-big-uploader
 ```
 
-Chương trình chạy theo thứ tự trong `games.h`, mỗi game lần lượt từ `startDate` đến hết `endDate` theo định dạng `YYYY-MM-DD`. Mỗi ngày liệt kê GCS, lọc tracking rồi xử lý các shard còn lại. Ngày không có shard hoặc đã được tracking đầy đủ sẽ được bỏ qua. Khi có dữ liệu mới, chương trình chờ S3 xác nhận và hoàn tất ghi tracking nếu bật trước khi sang ngày tiếp theo. Lỗi làm dừng lịch và log ghi rõ dataset cùng ngày đang xử lý.
+Chương trình chạy theo thứ tự trong `games.h`, mỗi game lần lượt từ `startDate` đến hết `endDate` theo định dạng `YYYY-MM-DD`. Mỗi ngày liệt kê GCS, export từ BigQuery nếu cần, lọc tracking rồi xử lý các shard còn lại. Khi có dữ liệu mới, chương trình chờ S3 xác nhận và hoàn tất ghi tracking nếu bật trước khi sang ngày tiếp theo. Lỗi làm dừng lịch và log ghi rõ dataset cùng ngày đang xử lý.
 
 Để chạy lẻ, chọn game bằng dataset khai báo trong `games.h`.
 
@@ -57,6 +57,14 @@ Lệnh chỉ có game và ngày đọc hết các trang GCS rồi xử lý và u
 ```
 
 Service account cần quyền liệt kê và đọc object nguồn. Chương trình lấy access token từ `gcloud auth print-access-token`. Mỗi worker dùng `curl` gọi GCS JSON API để đọc byte nén qua pipe. Archive truyền qua `--local-gz` được giữ lại.
+
+## Export từ BigQuery
+
+Khi import cả ngày và GCS trả về danh sách rỗng sau khi lọc tên shard, uploader dùng `project_id` và `dataset_id` trong `games.h` để tra bảng `events_intraday_YYYYMMDD`. Bảng đủ 28 giờ kể từ `created` được export thành JSONL nén GZIP dưới prefix GCS của ngày. Sau khi BigQuery xác nhận job thành công, uploader liệt kê lại GCS rồi tra tracking theo tên file.
+
+`make` đặt `export_bigquery.py` cạnh binary. Khi đóng gói source để build trên EC2, đưa cả file này vào gói và cài lại `requirements.txt`. Helper dùng cùng `creds_path` và location đọc từ bảng BigQuery. Service account cần quyền tạo job export và ghi các shard vào bucket GCS.
+
+Bảng chưa đủ 28 giờ được ghi vào log thường. Bảng không tồn tại hoặc export thành công nhưng GCS vẫn trả về 0 shard được ghi vào log lỗi và lượt chạy chuyển sang ngày kế tiếp. Lỗi đọc metadata, chạy job và liệt kê lại GCS làm dừng lượt chạy.
 
 ## Xử lý
 

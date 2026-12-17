@@ -2,6 +2,7 @@
 #include "failure_log.h"
 #include "games.h"
 #include "gcs.h"
+#include "python_helper.h"
 #include "s3.h"
 #include "tracking.h"
 #include <algorithm>
@@ -110,6 +111,38 @@ std::string s3Bucket() {
 
 enum class Mode { Local, List, DryRun, Upload };
 
+std::vector<std::string> exportMissingShards(GcsClient &gcs, const Game &game,
+                                            const std::string &date, const std::string &gcsBucket,
+                                            const std::string &prefix) {
+    if (game.dataset_id.empty())
+        throw std::runtime_error("BigQuery export requires dataset_id");
+
+    auto tableDate = date;
+    std::erase(tableDate, '-');
+    const auto table = game.project_id + "." + game.dataset_id + ".events_intraday_" + tableDate;
+    const auto destination = "gs://" + gcsBucket + "/" + prefix + "events_*.gz";
+    constexpr int DaySkipped = 3; // Exit status from export_bigquery.py.
+    std::cout << std::flush;
+    const int status = runPythonHelper("export_bigquery.py",
+        {"--", game.dataset.c_str(), date.c_str(), game.project_id.c_str(), table.c_str(),
+         destination.c_str(), game.creds_path.c_str()});
+    if (status == DaySkipped) return {};
+    if (status != 0)
+        throw std::runtime_error("BigQuery export failed for " + table + " (helper exit " +
+                                 std::to_string(status) + ")");
+
+    std::vector<std::string> shards;
+    try {
+        shards = gcs.listShards(gcsBucket, prefix);
+    } catch (const std::exception &error) {
+        throw std::runtime_error("GCS listing after BigQuery export failed for " + table + ": " + error.what());
+    }
+    if (shards.empty())
+        std::cerr << "day_skipped=bigquery_export_no_shards dataset=" << game.dataset
+                  << " date=" << date << " table=" << table << '\n';
+    return shards;
+}
+
 void runDay(const Game &game, const std::string &date, Mode mode, std::span<char *> requested,
             const std::string &bucket, FailureLog &failures, bool scheduled = false) {
     failures.dataset = game.dataset;
@@ -124,17 +157,28 @@ void runDay(const Game &game, const std::string &date, Mode mode, std::span<char
     const bool upload = mode == Mode::Upload;
     if (scheduled) std::cout << "dataset=" << game.dataset << " date=" << date << '\n';
     if (!local) {
+        if (game.project_id.empty()) throw std::runtime_error("GCS requires project_id");
         if (!fs::is_regular_file(game.creds_path))
             throw std::runtime_error("Missing service-account file " + game.creds_path);
         if (setenv("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", game.creds_path.c_str(), 1) < 0)
             throw std::system_error(errno, std::generic_category(), "setenv");
     }
     GcsClient gcs;
+    const std::string gcsBucket = local ? "" : "export-data-buckets-" + game.project_id;
     const std::string prefix = local ? "" : date + "/" + game.dataset + "/";
-    auto discovered = upload || listOnly ? gcs.listShards(game.bucket, prefix) : std::vector<std::string>{};
+    auto discovered = upload || listOnly ? gcs.listShards(gcsBucket, prefix) : std::vector<std::string>{};
     if (listOnly) {
         for (const auto &source : discovered) std::cout << source << '\n';
         return;
+    }
+    const auto tracking = upload ? setting("FIREBASE_TRACKING") : "";
+    if (!tracking.empty() && tracking != "read" && tracking != "write")
+        throw std::runtime_error("FIREBASE_TRACKING must be read or write");
+    const bool writeTracking = tracking == "write";
+
+    if (upload && requested.empty() && discovered.empty()) {
+        discovered = exportMissingShards(gcs, game, date, gcsBucket, prefix);
+        if (discovered.empty()) return;
     }
     std::vector<std::string> shards;
     if (upload && requested.empty()) shards = std::move(discovered);
@@ -149,7 +193,7 @@ void runDay(const Game &game, const std::string &date, Mode mode, std::span<char
             if (name.size() != 22 || !name.starts_with("events_") || !name.ends_with(".gz") ||
                 name.substr(7,12).find_first_not_of("0123456789") != std::string::npos)
                 throw std::runtime_error("Expected events_<12 digits>.gz");
-            source = "gs://" + game.bucket + "/" + prefix + name;
+            source = "gs://" + gcsBucket + "/" + prefix + name;
             if (upload && !std::binary_search(discovered.begin(), discovered.end(), source))
                 throw std::runtime_error("Requested shard is missing from GCS listing: " + name);
         }
@@ -159,22 +203,12 @@ void runDay(const Game &game, const std::string &date, Mode mode, std::span<char
         }
         shards.push_back(std::move(source));
     }
-    if (shards.empty()) {
-        if (!scheduled) throw std::runtime_error("No matching event shards in GCS");
-        std::cout << "day_skipped=no_gcs_shards\n";
-        return;
-    }
 
     std::string trackingFolder;
-    bool writeTracking = false;
     std::unique_ptr<S3Uploads> output;
     UploadBatch send;
     if (upload) {
-        const auto tracking = setting("FIREBASE_TRACKING");
-        if (!tracking.empty() && tracking != "read" && tracking != "write")
-            throw std::runtime_error("FIREBASE_TRACKING must be read or write");
-        writeTracking = tracking == "write";
-        trackingFolder = game.bucket + "/" + prefix;
+        trackingFolder = gcsBucket + "/" + prefix;
         const auto imported = listTrackedShards(trackingFolder);
         const auto candidates = shards.size();
         const auto skipped = std::erase_if(shards, [&](const auto &source) {

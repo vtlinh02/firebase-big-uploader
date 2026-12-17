@@ -144,7 +144,18 @@ query = parse_qs(url.query)
 assert sys.stdin.read() == "Authorization: Bearer fake-token\n"
 if "prefix" in query:
     prefix, = query["prefix"]
-    if prefix.startswith("2026-12-08/"):
+    export_case = os.getenv("FAKE_EXPORT_CASE")
+    if prefix.startswith("2026-12-07/") and export_case:
+        with Path("export-trace").open("a") as trace:
+            print("list", file=trace)
+        exported = Path("export-complete").exists()
+        if export_case == "list-error" or (export_case == "relist-error" and exported):
+            sys.stdout.buffer.write(b"HTTP/2 403 \r\nContent-Length: 0\r\n\r\n")
+            sys.exit(0)
+        result = {"items": [{"name": prefix + "000000000002.gz"}]} if (
+            exported and export_case != "empty-output"
+        ) else {"items": [{"name": prefix + "invalid.gz"}]}
+    elif prefix.startswith("2026-12-08/"):
         items = {
             "": {"nextPageToken": "p=2+", "items": [{"name": prefix + "000000000004.gz"}]},
             "p=2+": {"nextPageToken": "p3"},
@@ -215,11 +226,19 @@ if scenario == "slots":
     fake.chmod(0o700)
     (work / "boto3.py").write_text("""
 import os
+from pathlib import Path
 
 class DynamoDB:
     def query(self, **request):
         assert request["TableName"] == "FirebaseImportTracking"
         assert request["ConsistentRead"] is True
+        if os.getenv("FAKE_EXPORT_CASE"):
+            assert request["ExpressionAttributeValues"] == {
+                ":folder": {"S": "export-data-buckets-colony-flow/2026-12-07/com.abi.colony.flow/"},
+            }
+            with Path("export-trace").open("a") as trace:
+                print("tracking", file=trace)
+            return {"Items": [{"fileName": {"S": "events_000000000002.gz"}}]}
         assert request["ExpressionAttributeValues"] == {
             ":folder": {"S": "export-data-buckets-colony-flow/2026-12-08/com.abi.colony.flow/"},
         }
@@ -242,6 +261,64 @@ def client(service, *, region_name, config):
     botocore.mkdir()
     (botocore / "__init__.py").touch()
     (botocore / "config.py").write_text("class Config:\n    def __init__(self, **kwargs): pass\n")
+    google = work / "google"
+    (google / "api_core").mkdir(parents=True)
+    (google / "cloud").mkdir()
+    for package in (google, google / "api_core", google / "cloud"):
+        (package / "__init__.py").touch()
+    (google / "api_core" / "exceptions.py").write_text("class NotFound(Exception): pass\n")
+    (google / "cloud" / "bigquery.py").write_text("""
+import os
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from google.api_core.exceptions import NotFound
+
+DestinationFormat = SimpleNamespace(NEWLINE_DELIMITED_JSON="NEWLINE_DELIMITED_JSON")
+Compression = SimpleNamespace(GZIP="GZIP")
+ExtractJobConfig = SimpleNamespace
+table_id = "colony-flow.analytics_541300390.events_intraday_20261207"
+scenario = os.environ["FAKE_EXPORT_CASE"]
+
+def record(step):
+    with Path("export-trace").open("a") as trace:
+        print(step, file=trace)
+
+def finish():
+    record("wait")
+    if scenario == "export-error":
+        raise RuntimeError("fixture export failed")
+    Path("export-complete").touch()
+
+class Client:
+    @classmethod
+    def from_service_account_json(cls, path, *, project):
+        assert Path(path) == Path("credentials/colony.json") and project == "colony-flow"
+        return cls()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def get_table(self, table):
+        assert table == table_id
+        record("table")
+        if scenario == "missing-table":
+            raise NotFound()
+        if scenario == "table-error":
+            raise PermissionError("fixture get_table denied")
+        hours = 27 if scenario == "young-table" else 29
+        return SimpleNamespace(created=datetime.now(timezone.utc) - timedelta(hours=hours), location="US")
+
+    def extract_table(self, table, destination, *, job_config, location):
+        assert table == table_id and location == "US"
+        assert destination == "gs://export-data-buckets-colony-flow/2026-12-07/com.abi.colony.flow/events_*.gz"
+        assert job_config.destination_format == "NEWLINE_DELIMITED_JSON" and job_config.compression == "GZIP"
+        record("export")
+        return SimpleNamespace(job_id="fixture-job", result=finish)
+""")
     stream_slots = 20
     names = [f"events_{i:012d}.gz" for i in range(2, stream_slots + 4)]
     credentials = work / "credentials"
@@ -267,7 +344,7 @@ def client(service, *, region_name, config):
                                     capture_output=True, text=True, timeout=10)
     assert invalid_bucket.returncode != 0 and "S3_BUCKET must be a bucket name" in invalid_bucket.stderr
     for args, error in ((["2026-12-08", "--upload", names[1]], "Requested shard is missing"),
-                        (["2026-12-07"], "No matching event shards")):
+                        (["2026-12-07", "--upload", names[0]], "Requested shard is missing")):
         result = subprocess.run([APP, COLONY_DATASET, *args], cwd=work, env=env,
                                 capture_output=True, text=True, timeout=10)
         assert result.returncode != 0 and error in result.stderr and "s3_run=" not in result.stdout
@@ -281,6 +358,34 @@ def client(service, *, region_name, config):
                             capture_output=True, text=True, timeout=10)
     assert result.returncode != 0 and "fixture query failed" in result.stderr
     assert "s3_run=" not in result.stdout
+
+    for scenario, steps, stdout, stderr, exit_code in (
+        ("list-only", "list", "gcs_list_shards=0", "", 0),
+        ("success", "list table export wait list tracking", "tracking_skipped=1 tracking_to_process=0", "", 0),
+        ("missing-table", "list table", "", "day_skipped=bigquery_table_missing", 0),
+        ("young-table", "list table", "day_skipped=bigquery_table_too_young", "", 0),
+        ("empty-output", "list table export wait list", "", "day_skipped=bigquery_export_no_shards", 0),
+        ("list-error", "list", "", "GCS list failed", 1),
+        ("invalid-tracking", "list", "", "FIREBASE_TRACKING must be read or write", 1),
+        ("table-error", "list table", "", "fixture get_table denied", 1),
+        ("export-error", "list table export wait", "", "job_id=fixture-job error=fixture export failed", 1),
+        ("relist-error", "list table export wait list", "", "GCS listing after BigQuery export failed", 1),
+    ):
+        case = work / scenario
+        case.mkdir()
+        (case / "credentials").symlink_to(credentials, target_is_directory=True)
+        args = [APP, COLONY_DATASET, "2026-12-07"]
+        if scenario == "list-only":
+            args.append("--list")
+        case_env = dict(env, S3_BUCKET="fixture-bucket", FAKE_EXPORT_CASE=scenario)
+        if scenario == "invalid-tracking":
+            case_env["FIREBASE_TRACKING"] = "invalid"
+        result = subprocess.run(args, cwd=case, env=case_env,
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode == exit_code, result.stderr + result.stdout
+        assert stdout in result.stdout and (stderr in result.stderr if stderr else not result.stderr), result
+        assert (case / "export-trace").read_text().split() == steps.split()
+        assert "s3_run=" not in result.stdout
 
     for stage, expected_error in (("download", "GCS curl exit 56"), ("gunzip", "Truncated gzip stream"),
                                   ("bad-crc", "incorrect data check"),
@@ -380,4 +485,5 @@ def client(service, *, region_name, config):
         intervals = [(s["stream_start_offset_s"], s["merge_done_offset_s"]) for s in stages.values()]
         assert max(sum(begin <= t < finish for begin, finish in intervals) for t, _ in intervals) == stream_slots
 
-print("Passed paginated listing, 20 concurrent streams, range recovery, failure logs, 32 MiB merges and whole 500 MiB batches.")
+print("Passed BigQuery export fallback, paginated listing, 20 concurrent streams, range recovery, "
+      "failure logs, 32 MiB merges and whole 500 MiB batches.")
